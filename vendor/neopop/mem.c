@@ -148,6 +148,7 @@ static void* translate_address_read(_u32 address)
 	if (eepromStatusEnable)
 	{
 		eepromStatusEnable = FALSE;
+		mem_map();	// (Parrot Cart) the banks read straight again
 		if (address == 0x220000 || address == 0x230000)
 		{
 			eepromStatus = 0xFFFFFFFF;
@@ -235,6 +236,11 @@ static void* translate_address_write(_u32 address)
 			if (address == 0x220000 || address == 0x230000)
 			{
 				eepromStatusEnable = TRUE;
+				// (Parrot Cart) NeoPop answers the next read past 0xFFFF
+				// (0xFF from 0x220000 or 0x230000: a flash block erased),
+				// so until then the banks are read the slow way
+				for (int i = 1; i < 256; i++)
+					mem_rd[i] = NULL;
 				return NULL;
 			}
 
@@ -450,6 +456,8 @@ void reset_memory(void)
 
 	eepromStatusEnable = FALSE;
 	memory_flash_command = FALSE;
+	if (rom.data)
+		mem_map();	// (Parrot Cart) as eepromStatusEnable may have left it
 
 	memset(ram, 0, sizeof(ram));	//Clear ram
 
