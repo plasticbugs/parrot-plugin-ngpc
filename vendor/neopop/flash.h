@@ -52,5 +52,11 @@ void flash_write(_u32 start_address, _u16 length);
 //Stores the flash data
 void flash_commit(void);
 
+// (Parrot Cart) the system's buffer for the .ngf, and the writes not yet
+// committed (flash.c)
+extern _u8* flash_file;
+extern _u32 flash_file_max;
+extern BOOL flash_dirty;
+
 //=============================================================================
 #endif

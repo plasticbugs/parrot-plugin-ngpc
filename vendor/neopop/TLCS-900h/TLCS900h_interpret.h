@@ -68,6 +68,13 @@ void instruction_error(char* vaMessage,...);
 
 #define FETCH8		loadB(pc++)
 
+// (Parrot Cart) idle loops (TLCS900h_interpret.c): a jump taken back to
+// at most 256 bytes before the end of the jump calls TLCS_BACK
+extern BOOL tlcs_idle;
+void TLCS900h_line(void);	// (Parrot Cart) to the end of the line (neopop.c's emulate_frame)
+void tlcs_loop_check(void);
+#define TLCS_BACK(from)	{ if (pc <= (from) && (from) - pc <= 256) tlcs_loop_check(); }
+
 _u16 fetch16(void);
 _u32 fetch24(void);
 _u32 fetch32(void);

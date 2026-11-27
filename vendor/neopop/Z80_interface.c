@@ -1,4 +1,3 @@
-#pragma GCC optimize("Ofast")
 //---------------------------------------------------------------------------
 // NEOPOP : Emulator as in Dreamland
 //
@@ -37,6 +36,13 @@
 =======================================
 - Added correct DMA chaining behaviour.
 
+2026 - Parrot Cart
+=======================================
+- The Z80 is the plugin's own (src/ngpz80.c) in place of Marat
+	Fayzullin's, whose license isn't the GPL's. It runs a line at a time
+	(Z80_line, from emulate_frame), half the TLCS-900h's states, and not
+	at all while it is halted with nothing to wake it.
+
 //---------------------------------------------------------------------------
 */
 
@@ -47,48 +53,23 @@
 #include "TLCS-900h/TLCS900h_registers.h"
 #include "interrupt.h"
 #include "dma.h"
+#include "ngpz80.h"
 
 //=============================================================================
+// The Z80's bus past its 4K of RAM (the TLCS-900h's 0x7000-0x7FFF):
+// NeoPop's RdZ80() and WrZ80().
 
-int DAsm(char *S,byte *A);
-
-Z80 Z80_regs;
-
-//=============================================================================
-
-_u8 RdZ80(_u16 address)
+uint8_t ngpz80_rd(uint16_t address)
 {
-	if (address <= 0xFFF)
-		return ram[0x7000 + address];
-
 	if (address == 0x8000)
-	{
-#ifdef NEOPOP_DEBUG
-		if (filter_sound)
-			system_debug_message("z80 <- TLCS900h: Read ... %02X", ram[0xBC]);
-#endif
 		return ram[0xBC];
-	}
-
 	return 0;
 }
 
-//=============================================================================
-
-void WrZ80(_u16 address, _u8 value)
+void ngpz80_wr(uint16_t address, uint8_t value)
 {
-	if (address <= 0x0FFF)
-	{
-		ram[0x7000 + address] = value;
-		return;
-	}
-
 	if (address == 0x8000)
 	{
-#ifdef NEOPOP_DEBUG
-		if (filter_sound)
-			system_debug_message("z80 -> TLCS900h: Write ... %02X", value);
-#endif
 		ram[0xBC] = value;
 		return;
 	}
@@ -109,99 +90,90 @@ void WrZ80(_u16 address, _u8 value)
 
 //=============================================================================
 
-void OutZ80(_u16 port, _u8 value)
+static int z80_owed;		// cycles the Z80 is owed, in half cycles (it runs over a little)
+static _u32 z80_hint;		// the TLCS-900h's states into this line the Z80 has been given
+_u32 z80_cycles;		// (for the plugin's numbers) cycles run
+
+static void z80_give(_u32 states)
 {
-#ifdef NEOPOP_DEBUG
-//	if (filter_sound) system_debug_message("Z80: Port out %04X <= %02X", port, value);
-#endif
+	z80_owed += (int)states;	// 3.072 MHz, half the TLCS-900h's 6.144
+	if (!Z80ACTIVE)
+	{
+		z80_owed = 0;
+		return;
+	}
+	if (z80_owed >= 2)
+	{
+		int ran = ngpz80_run(z80_owed >> 1);
+		z80_owed -= ran << 1;
+		z80_cycles += (_u32)ran;
+	}
 }
 
-_u8 InZ80(_u16 port)
+// the end of a line: the rest of it
+void Z80_line(void)
 {
-#ifdef NEOPOP_DEBUG
-//	if (filter_sound) system_debug_message("Z80: Port in %04X", port);
-#endif
-	return 0;
+	if (z80_hint < TIMER_HINT_RATE)
+		z80_give(TIMER_HINT_RATE - z80_hint);
+	z80_hint = 0;
 }
 
-//=============================================================================
-
-void PatchZ80(register Z80 *R)
+// (Parrot Cart) The Z80 brought up to the TLCS-900h's time in the line,
+// before a write that it answers (0xB9, 0xBA, 0xBC: mem.c's post_write):
+// a game that lets the Z80 go and sends it an NMI a few instructions
+// later finds it a few instructions into its start, as the Pocket would,
+// not still at 0 (Card Fighters' Clash 2 lost its first command so).
+void Z80_sync(void)
 {
-	// Empty
+	if (timer_hint > z80_hint && timer_hint < TIMER_HINT_RATE)
+	{
+		z80_give(timer_hint - z80_hint);
+		z80_hint = timer_hint;
+	}
 }
 
-word LoopZ80(register Z80 *R)
-{
-	return INT_QUIT;
-}
+static BOOL z80_on;		// let run (0xB9 is 0x55), as last seen by Z80_power()
 
-//=============================================================================
+// (Parrot Cart) From a write to 0xB9 (mem.c's post_write). Off, the Z80
+// is held in reset, so it starts again at 0 with nothing pending when it
+// is let go: a game turns it off, loads a new driver and turns it on.
+// NeoPop's Z80 kept its place and took the interrupts that came while it
+// was off, which got it back to 0 in the end by luck (a RETI from the
+// empty stack).
+void Z80_power(void)
+{
+	const BOOL on = Z80ACTIVE;
+	if (on && !z80_on)
+		Z80_reset();
+	z80_on = on;
+}
 
 void Z80_nmi(void)
 {
-	IntZ80(&Z80_regs, INT_NMI);
+	if (Z80ACTIVE)
+		ngpz80.nmi = 1;
 }
+
+_u32 z80_irqs;			// (for the plugin's numbers) interrupts raised
 
 void Z80_irq(void)
 {
-	Z80_regs.IFF |= IFF_1;
-	IntZ80(&Z80_regs, INT_IRQ);
+	z80_irqs++;
+	// NeoPop's: the interrupt is taken whether the Z80 has them on or not
+	if (Z80ACTIVE)
+	{
+		ngpz80.iff1 = 1;
+		ngpz80.irq = 1;
+	}
 }
 
 void Z80_reset(void)
 {
-	ResetZ80(&Z80_regs);
-	Z80_regs.SP.W = 0;
-}
-
-//=============================================================================
-
-_u16 Z80_getReg(_u8 reg)
-{
-	_u16* r = (_u16*)&Z80_regs;
-	return r[reg];
-}
-
-void Z80_setReg(_u8 reg, _u16 value)
-{
-	_u16* r = (_u16*)&Z80_regs;
-	r[reg] = value;
-}
-
-//=============================================================================
-
-char* Z80_disassemble(_u16* pc_in)
-{
-	int bcnt, i;
-	_u16 pc = *pc_in;
-	char instr[64];	//Print the disassembled instruction to this string
-	_u8 str[80];
-	memset(str, 0, 80);
-	
-	//Add the program counter
-	sprintf(str, "<z80> %03X: ", pc);
-
-	//Disassemble instruction
-    bcnt = DAsm(instr,ram + 0x7000 + pc);
-
-	//Add the instruction
-	strcat(str, instr);
-
-	//Add the bytes used
-	for (i = strlen(str); i < 32; i++)
-		str[i] = ' ';
-	str[32] = '\"';
-	for (i = 0; i < bcnt; i++)
-	{
-		_u8 tmp[80];
-		sprintf(tmp, "%02X ", *(ram + 0x7000 + pc + i));
-		strcat(str, tmp);
-	}
-	str[strlen(str) - 1] = '\"';
-
-	*pc_in = pc + bcnt;
-	return strdup(str);
+	ngpz80_reset(ram + 0x7000);
+	ngpz80.sp.w = 0;		// (NeoPop's)
+	z80_owed = 0;
+	z80_hint = 0;
+	z80_on = Z80ACTIVE;
 }
 
 //=============================================================================

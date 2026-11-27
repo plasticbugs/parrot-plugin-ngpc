@@ -1,4 +1,3 @@
-#pragma GCC optimize("Ofast")
 //---------------------------------------------------------------------------
 // NEOPOP : Emulator as in Dreamland
 //
@@ -92,7 +91,8 @@ void sngMAX()
 //===== HALT
 void sngHALT()
 {
-	system_message("CPU halt requested and ignored.\nPlease send me a saved state.");
+	// (Parrot Cart) the time to the next event passes (emulate_frame)
+	tlcs_idle = TRUE;
 	cycles = 8;
 }
 
@@ -256,14 +256,18 @@ void sngPOPF()
 //===== JP nn
 void sngJP16()
 {
+	_u32 from = pc + 2;
 	pc = fetch16();
+	TLCS_BACK(from);
 	cycles = 7;
 }
 
 //===== JP nnn
 void sngJP24()
 {
+	_u32 from = pc + 3;
 	pc = fetch24();
+	TLCS_BACK(from);
 	cycles = 7;
 }
 
@@ -348,8 +352,11 @@ void sngJR()
 {
 	if (conditionCode(first & 0xF))
 	{
+		_s8 d = (_s8)FETCH8;
+		_u32 from = pc;
 		cycles = 8;
-		pc = (_s8)FETCH8 + pc;
+		pc = d + pc;
+		TLCS_BACK(from);
 	}
 	else
 	{
@@ -363,8 +370,11 @@ void sngJRL()
 {
 	if (conditionCode(first & 0xF))
 	{
+		_s16 d = (_s16)fetch16();
+		_u32 from = pc;
 		cycles = 8;
-		pc = (_s16)fetch16() + pc;
+		pc = d + pc;
+		TLCS_BACK(from);
 	}
 	else
 	{

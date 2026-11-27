@@ -1,4 +1,3 @@
-#pragma GCC optimize("Ofast")
 //---------------------------------------------------------------------------
 // NEOPOP : Emulator as in Dreamland
 //
@@ -46,11 +45,8 @@
 
 //=============================================================================
 
-_u16 cfb[256*256];
-_u8 zbuffer[256];
-
-_u16* cfb_scanline;	//set = scanline * SCREEN_WIDTH
-_u8 scanline;
+// (Parrot Cart) no frame buffer: the system draws each line (ngpcv.c)
+BOOL gfx_draw_on;
 
 _u8 winx = 0, winw = SCREEN_WIDTH;
 _u8 winy = 0, winh = SCREEN_HEIGHT;
@@ -59,8 +55,6 @@ _u8 scroll2x = 0, scroll2y = 0;
 _u8 scrollsprx = 0, scrollspry = 0;
 _u8 planeSwap = 0;
 _u8 bgc = 0, oowc = 0;
-
-_u16 r,g,b;
 
 _u8 negative;	//Negative / Positive switched?
 

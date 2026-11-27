@@ -1,4 +1,3 @@
-#pragma GCC optimize("Ofast")
 //---------------------------------------------------------------------------
 // NEOPOP : Emulator as in Dreamland
 //
@@ -104,6 +103,13 @@ typedef struct
 static FlashFileBlockHeader	blocks[256];
 static _u16 block_count;
 
+// (Parrot Cart) no malloc: the .ngf file is made and read in the system's
+// buffer (the cart's PSRAM), flash_file_max bytes long. flash_dirty: a
+// flash write since the last flash_commit().
+_u8* flash_file;
+_u32 flash_file_max;
+BOOL flash_dirty;
+
 //=============================================================================
 
 //-----------------------------------------------------------------------------
@@ -191,8 +197,11 @@ void flash_read(void)
 	}
 
 	//Read the flash data
-	flashdata = (_u8*)malloc(header.total_file_length * sizeof(_u8));
-	system_io_flash_read(flashdata, header.total_file_length);
+	if (header.total_file_length > flash_file_max || header.block_count > FLASH_MAX_BLOCKS)
+		return;
+	flashdata = flash_file;
+	if (system_io_flash_read(flashdata, header.total_file_length) == FALSE)
+		return;
 
 	//Read header
 	block_count = header.block_count;
@@ -217,8 +226,6 @@ void flash_read(void)
 	}
 	memory_unlock_flash_write = FALSE;
 
-	//Tidy up.
-	free(flashdata);
 
 	optimise_blocks();		//Optimise
 
@@ -238,6 +245,8 @@ void flash_write(_u32 start_address, _u16 length)
 
 	//Now we need a new flash command before the next flash write will work!
 	memory_flash_command = FALSE;
+
+	flash_dirty = TRUE;
 
 //	system_debug_message("flash write: %06X, %d bytes", start_address, length);
 
@@ -260,6 +269,10 @@ void flash_write(_u32 start_address, _u16 length)
 	}
 
 	// New block needs to be added
+	if (block_count == FLASH_MAX_BLOCKS)
+		optimise_blocks();
+	if (block_count == FLASH_MAX_BLOCKS)
+		return;		// (Parrot Cart) full: not kept
 	blocks[block_count].start_address = start_address;
 	blocks[block_count].data_length = length;
 	block_count++;
@@ -292,7 +305,13 @@ void flash_commit(void)
 	}
 
 	//Write the flash data
-	flashdata = (_u8*)malloc(header.total_file_length * sizeof(_u8));
+	flash_dirty = FALSE;
+	if (header.total_file_length > flash_file_max)
+	{
+		system_io_flash_write(NULL, header.total_file_length);	// too big
+		return;
+	}
+	flashdata = flash_file;
 
 	//Copy header
 	memcpy(flashdata, &header, sizeof(FlashFileHeader));
@@ -316,8 +335,6 @@ void flash_commit(void)
 
 	//Try to Write flash buffer
 	system_io_flash_write(flashdata, header.total_file_length);
-
-	free(flashdata);
 }
 
 //=============================================================================

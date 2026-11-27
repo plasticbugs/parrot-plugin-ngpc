@@ -1,4 +1,3 @@
-#pragma GCC optimize("Ofast")
 //---------------------------------------------------------------------------
 // NEOPOP : Emulator as in Dreamland
 //
@@ -140,82 +139,25 @@ static __inline void gfx_hint(void)
 
 static __inline void gfx_draw(void)
 {
-	if (frameskip_count == 0)
-	{
-		//Draw the scanline
-		if (ram[0x8009] < SCREEN_HEIGHT)
-		{
-			if (ram[0x6F95] == 0x10)	gfx_draw_scanline_colour();
-			else						gfx_draw_scanline_mono();
-		}
-	}
+	// (Parrot Cart) the system draws the line (ngpcv.c)
+	if (gfx_draw_on && ram[0x8009] < SCREEN_HEIGHT)
+		system_draw_line(ram[0x8009]);
 }
 
-void updateTimers(_u8 cputicks)
+//=============================================================================
+// (Parrot Cart) NeoPop called updateTimers() after every instruction. Here
+// the H-INT part runs at the end of each line (line_end(), from
+// emulate_frame()), and the timers only when one of them can next tick:
+// timer_acc counts the states since they were last brought up to date and
+// timer_due how many there are until the soonest can tick. Then
+// timers_sync() gives them all those states at once. Nothing can tick in
+// between, so it is as NeoPop had it, state for state. A write to their
+// settings (0x20-0x28) brings them up to date after its instruction.
+
+_s32 timer_acc, timer_due;
+
+static void timers_tick(_u32 cputicks)
 {
-	//increment H-INT timer
-	timer_hint += cputicks;
-
-	//=======================
-
-	//End of scanline / Start of Next one
-	if (timer_hint >= TIMER_HINT_RATE)
-	{
-		_u8 data;
-
-		// ============= END OF CURRENT SCANLINE =============
-
-		if (gfx_hack)	{	gfx_draw(); gfx_hint(); }
-		else			{	gfx_hint();	gfx_draw(); }
-
-		// ============= START OF NEXT SCANLINE =============
-
-		ram[0x8009]++;	//Next scanline
-		timer_hint = 0;	//Start of next scanline
-
-		//Comms. Read interrupt
-		if ((ram[0xB2] & 1) == 0 && system_comms_poll(&data) && 
-			(statusIFF() <= (ram[0x77] & 7)))
-		{
-			ram[0x50] = data;
-			interrupt(12); 
-			if (ram[0x007C] == 0x19)		DMA_update(0);
-			else { if (ram[0x007D] == 0x19)	DMA_update(1);
-			else { if (ram[0x007E] == 0x19)	DMA_update(2);
-			else { if (ram[0x007F] == 0x19)	DMA_update(3);	}}}
-		}
-
-		//V_Int?
-		if (ram[0x8009] == SCREEN_HEIGHT)
-		{
-			//Frameskip
-			frameskip_count = (frameskip_count + 1) % system_frameskip_key;
-
-			ram[0x8010] = 0x40;	//Character Over / Vblank Status
-			system_VBL();	//Update the screen
-
-			//Vertical Interrupt? (Confirmed IRQ Level)
-			if (statusIFF() <= 4 && (ram[0x8000] & 0x80))
-			{
-				interrupt(5); // VBL
-
-				if (ram[0x007C] == 0x0B)		DMA_update(0);
-				else { if (ram[0x007D] == 0x0B)	DMA_update(1);
-				else { if (ram[0x007E] == 0x0B)	DMA_update(2);
-				else { if (ram[0x007F] == 0x0B)	DMA_update(3);	}}}
-			}
-		}
-
-		//End of V_Int
-		if (ram[0x8009] == 198 + 1)	//Last scanline + 1
-		{
-			ram[0x8009] = 0;
-			ram[0x8010] = 0;	//Character Over / Vblank Status
-		}
-	}
-
-	//=======================
-
 	//Tick the Clock Generator
 	timer_clock0 += cputicks;
 	timer_clock1 += cputicks;
@@ -440,7 +382,104 @@ void updateTimers(_u8 cputicks)
 		}
 	}
 
-	//=======================
+}
+
+// the states until the soonest running timer can tick (it ticks when its
+// clock reaches its rate)
+static _s32 timers_next(void)
+{
+	_s32 d = 1 << 30, n;
+	_u8 trun = ram[0x20];
+
+#define DUE(clock, rate)	{ n = (_s32)(rate) - (_s32)(clock); if (n < d) d = n; }
+	if (trun & 0x01)
+		switch (ram[0x24] & 0x03)
+		{
+		case 1: DUE(timer_clock0, TIMER_T1_RATE); break;
+		case 2: DUE(timer_clock0, TIMER_T4_RATE); break;
+		case 3: DUE(timer_clock0, TIMER_T16_RATE); break;
+		}
+	if (trun & 0x02)
+		switch ((ram[0x24] & 0x0C) >> 2)
+		{
+		case 1: DUE(timer_clock1, TIMER_T1_RATE); break;
+		case 2: DUE(timer_clock1, TIMER_T16_RATE); break;
+		case 3: DUE(timer_clock1, TIMER_T256_RATE); break;
+		}
+	if (trun & 0x04)
+		switch (ram[0x28] & 0x03)
+		{
+		case 1: DUE(timer_clock2, 56); break;
+		case 2: DUE(timer_clock2, TIMER_T4_RATE); break;
+		case 3: DUE(timer_clock2, TIMER_T16_RATE); break;
+		}
+	if (trun & 0x08)
+		switch ((ram[0x28] & 0x0C) >> 2)
+		{
+		case 1: DUE(timer_clock3, TIMER_T1_RATE); break;
+		case 2: DUE(timer_clock3, TIMER_T16_RATE); break;
+		case 3: DUE(timer_clock3, TIMER_T256_RATE); break;
+		}
+#undef DUE
+	return d;
+}
+
+void timers_sync(void)
+{
+	timers_tick((_u32)timer_acc);
+	timer_acc = 0;
+	timer_due = timers_next();
+	// RAS.H (0x8008), as NeoPop worked it out at each read
+	ram[0x8008] = (_u8)((abs(TIMER_HINT_RATE - (int)timer_hint)) >> 2);
+}
+
+void timers_changed(void)
+{
+	timer_due = 0;		// up to date at the end of this instruction
+}
+
+// The end of a line: NeoPop's H-INT part of updateTimers(), then the
+// timers with the states since they were last brought up to date.
+void line_end(void)
+{
+	// ============= END OF CURRENT SCANLINE =============
+
+	if (gfx_hack)	{	gfx_draw(); gfx_hint(); }
+	else			{	gfx_hint();	gfx_draw(); }
+
+	// ============= START OF NEXT SCANLINE =============
+
+	ram[0x8009]++;	//Next scanline
+	timer_hint = 0;	//Start of next scanline
+
+	// (the comms port isn't there)
+
+	//V_Int?
+	if (ram[0x8009] == SCREEN_HEIGHT)
+	{
+		ram[0x8010] = 0x40;	//Character Over / Vblank Status
+		system_VBL();	//Update the screen
+
+		//Vertical Interrupt? (Confirmed IRQ Level)
+		if (statusIFF() <= 4 && (ram[0x8000] & 0x80))
+		{
+			interrupt(5); // VBL
+
+			if (ram[0x007C] == 0x0B)		DMA_update(0);
+			else { if (ram[0x007D] == 0x0B)	DMA_update(1);
+			else { if (ram[0x007E] == 0x0B)	DMA_update(2);
+			else { if (ram[0x007F] == 0x0B)	DMA_update(3);	}}}
+		}
+	}
+
+	//End of V_Int
+	if (ram[0x8009] == 198 + 1)	//Last scanline + 1
+	{
+		ram[0x8009] = 0;
+		ram[0x8010] = 0;	//Character Over / Vblank Status
+	}
+
+	timers_sync();
 }
 
 //=============================================================================
@@ -458,6 +497,9 @@ void reset_timers(void)
 	timer_clock1 = 0;
 	timer_clock2 = 0;
 	timer_clock3 = 0;
+
+	timer_acc = 0;
+	timer_due = 0;
 }
 
 //=============================================================================

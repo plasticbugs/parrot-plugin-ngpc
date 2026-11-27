@@ -17,7 +17,20 @@ set(BUILD_EPOCH 1795737600)
 set(CMAKE_C_COMPILER_LAUNCHER ${CMAKE_COMMAND} -E env SOURCE_DATE_EPOCH=${BUILD_EPOCH})
 set(CMAKE_CXX_COMPILER_LAUNCHER ${CMAKE_COMMAND} -E env SOURCE_DATE_EPOCH=${BUILD_EPOCH})
 
-add_executable(neo_geo_pocket_color src/main.c)
+# NeoPop's core (vendor/neopop, GPL-2.0-or-later) with the plugin's own Z80
+# (src/ngpz80.c), the picture's encoder from the NES plugin (src/nescv.c,
+# LGPL-2.1) and the plugin's own files. The emulator's files are built for
+# speed (-O3 -fno-data-sections: references/porting.md, "Memory and the build").
+set(NP ${CMAKE_CURRENT_LIST_DIR}/vendor/neopop)
+set(NPSRC ${NP}/neopop.c ${NP}/bios.c ${NP}/biosHLE.c ${NP}/dma.c ${NP}/flash.c ${NP}/gfx.c
+          ${NP}/interrupt.c ${NP}/mem.c ${NP}/rom.c ${NP}/sound.c ${NP}/Z80_interface.c
+          ${NP}/TLCS-900h/TLCS900h_interpret.c ${NP}/TLCS-900h/TLCS900h_interpret_dst.c
+          ${NP}/TLCS-900h/TLCS900h_interpret_reg.c ${NP}/TLCS-900h/TLCS900h_interpret_single.c
+          ${NP}/TLCS-900h/TLCS900h_interpret_src.c ${NP}/TLCS-900h/TLCS900h_registers.c)
+set_source_files_properties(${NPSRC} src/ngpcv.c src/nescv.c src/ngpz80.c PROPERTIES COMPILE_OPTIONS "-O3;-fno-data-sections;-w")
+add_executable(neo_geo_pocket_color src/main.c src/ngpcv.c src/nescv.c src/ngpz80.c ${NPSRC})
+target_include_directories(neo_geo_pocket_color PRIVATE ${CMAKE_CURRENT_LIST_DIR}/src ${NP} ${NP}/TLCS-900h)
+target_compile_definitions(neo_geo_pocket_color PRIVATE NESCV_MEMO_BITS=12 NESCV_FAST_KEYS)
 parrotcart_frames(neo_geo_pocket_color)           # a whole picture every TV frame: the frame kernel
 
 # The features (docs/features.md). Each one links its code, sets up the

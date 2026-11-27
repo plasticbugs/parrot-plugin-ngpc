@@ -1,6 +1,8 @@
 # What in this repository came from elsewhere
 
-The plugin's code is GPL-2.0-or-later (`LICENSE`). The plugin template it
+The plugin's code is GPL-2.0-or-later (`LICENSE`), including its Z80
+(`src/ngpz80.c`) and its renderer (`src/ngpcv.c`, which draws the lines
+the way NeoPop's scanline renderers do). The plugin template it
 started from (its build files, `lib/`, `test/`, `tools/`, `docs/` and
 workflows) and the copy of the cart's SDK in `sdk/` are by the Parrot Cart
 contributors, under the MIT license below. These parts came from other
@@ -8,6 +10,8 @@ projects and keep their original licenses:
 
 | Where | What | License |
 |---|---|---|
+| `vendor/neopop/` | NeoPop 0.71 (neopop_uk), the Neo Geo Pocket emulator, as [xrip/pico-neogeo-pocket](https://github.com/xrip/pico-neogeo-pocket) has it at commit `14b86ed`, with the changes listed in its `VENDORED.md` | GPL-2.0-or-later (`LICENSE`) |
+| `src/nescv.c`, `src/nescv.h` | the picture encoder of the Parrot Cart NES plugin ([parrot-plugin-nes](https://github.com/plasticbugs/parrot-plugin-nes) at `dfd06f5`), with two additions: a band of some columns only (`nescv_band_cols()`) and a faster key for pixels that are colours already | LGPL-2.1 (`tools/licenses/LGPL-2.1.txt`) |
 | `sdk/firmware/revc/sdk/tinyusb/` | [TinyUSB](https://github.com/hathach/tinyusb) (Ha Thach and contributors), with the cart's fixes, listed in its `VENDORED.md` | MIT (`sdk/firmware/revc/sdk/tinyusb/LICENSE`) |
 | `sdk/firmware/revc/midihello/tinyusb_fix/hub.c` | TinyUSB 0.18's hub driver with one fix (used only when a plugin builds against the pico-sdk's TinyUSB) | MIT (its header) |
 | `sim/third_party/rtmidi/` | [RtMidi](https://github.com/thestk/rtmidi) 6.1.0 (Gary P. Scavone and contributors), unchanged, listed in its `VENDORED.md`: the simulator's MIDI ports | MIT-style (`sim/third_party/rtmidi/LICENSE`) |

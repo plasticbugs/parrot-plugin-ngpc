@@ -173,26 +173,10 @@ b2b_fails() {
 # Each run fails on any rule the models see (test/host/host.c). After a
 # run's folder, add what your plugin's log must show, as grep -E patterns:
 # its note ('note "Saved"'), PSG bytes ('psg 9F'), MIDI ('midi 90 3C').
+# (The plugin's own checks are test/ngpc.sh: it is built from vendor/ as
+# well as src/, which test/host/build.sh doesn't take. The simulator does.)
 if wanted neo-geo-pocket-color; then
-    PC_END=3000 PC_SCRIPT="500:joy=up+fire 900:joy= 1200:key=5 1500:key= 2000:joy=fire2 2300:joy=" \
-        run neo-geo-pocket-color "$kit/src" 'back to the menu'
-fi
-if wanted neo-geo-pocket-color-usb; then
-    PC_END=4000 PC_SCRIPT="2000:pad=south+l 2100:lstick=1500,-900 2200:rstick=-2048,2047 2400:pad=east+up 3800:snap=usb" \
-        run neo-geo-pocket-color-usb "$kit/src" 'usb: the port is a host' 'back to the menu'
-fi
-if wanted neo-geo-pocket-color-card; then
-    PC_END=1500 run neo-geo-pocket-color-nocard "$kit/src" 'back to the menu'
-    card "MS-DOS FAT32:MBRSPUD:fat32" '/NGPC'
-    for n in 1 2; do
-        PC_CARD=$out/card-fat32.cdr PC_END=2500 run "neo-geo-pocket-color-card-$n" "$kit/src" 'back to the menu'
-    done
-    card_fsck fat32 "MS-DOS FAT32"     # (card_check also reads a save's bytes: test/run.sh)
-fi
-if wanted neo-geo-pocket-color-open; then
-    card "MS-DOS FAT32:MBRSPUD:fat32"
-    PC_CARD=$out/card-fat32.cdr PC_OPEN="/A first file.txt" PC_END=2500 \
-        run neo-geo-pocket-color-open "$kit/src" 'back to the menu'
+    echo "neo-geo-pocket-color: test/ngpc.sh [GAME] runs its checks in the simulator"
 fi
 # ---- the examples ----
 # (left out with examples/: tools/new-plugin.py --examples keeps them)

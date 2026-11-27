@@ -1,4 +1,3 @@
-#pragma GCC optimize("Ofast")
 //---------------------------------------------------------------------------
 // NEOPOP : Emulator as in Dreamland
 //
@@ -272,7 +271,9 @@ void dstJP()
 {
 	if (conditionCode(second & 0xF))
 	{
+		_u32 from = pc;
 		pc = mem;
+		TLCS_BACK(from);
 		cycles = 9;
 	}
 	else

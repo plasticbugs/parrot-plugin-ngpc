@@ -1,4 +1,3 @@
-#pragma GCC optimize("Ofast")
 //---------------------------------------------------------------------------
 // NEOPOP : Emulator as in Dreamland
 //
@@ -56,7 +55,7 @@
 */
 
 #include "neopop.h"
-#include "TLCS-900h/TLCS900h_disassemble.h"
+#include "TLCS-900h/TLCS900h_registers.h"	// (Parrot Cart: no disassembler)
 #include "dma.h"
 #include "mem.h"
 #include "interrupt.h"

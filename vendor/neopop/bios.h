@@ -39,7 +39,11 @@
 #define __BIOS__
 //=============================================================================
 
-extern const _u8 bios[0x10000];
+// (Parrot Cart) the BIOS image is made at bios_install() (neopop.h: bios)
+
+// the system's date and time for VECT_RTCGET: BCD year (2000 +), month,
+// day, hours, minutes, seconds, then (year % 4) << 4 | weekday
+void system_rtc(_u8 t[7]);
 
 void iBIOSHLE(void);
 

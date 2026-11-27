@@ -2,409 +2,591 @@
 // Copyright (c) 2026 Parrot Cart
 //
 // Neo Geo Pocket Color: Neo Geo Pocket Color and Neo Geo Pocket games on the
-// ColecoVision.
+// ColecoVision, from the cart's menu (.ngc and .ngp).
 //
-// Made by tools/new-plugin.py, with USB game pads, the PSRAM, a save file on
-// the card and the file the menu opens it with (.ngc .ngp). It builds and runs
-// as it is, with each feature on the TV, working. YOUR CODE marks where yours
-// goes; take out what you don't want to show. docs/features.md has the
-// features, sdk/firmware/revc/sdk/README.md the SDK.
+// The emulator is NeoPop 0.71 (neopop_uk) as xrip's pico-neogeo-pocket has
+// it, in vendor/neopop, with the kit's lib/z80 for the sound CPU
+// (vendor/neopop/VENDORED.md has what changed). The game is read into the
+// PSRAM. Each TV frame the console gets one list (the frame kernel): the
+// sound chip's registers and as much of the newest picture as fits, the
+// picture made by nescv (the NES plugin's tile cache) from the lines that
+// ngpcv draws in the TMS9918's colours. One Pocket frame runs a TV frame
+// when the emulator keeps up; when it doesn't, the game runs slower.
 //
-// How a plugin runs. The cart has two cores:
-//
-//   core 1  is the cartridge: it answers every read the console makes,
-//           from a small Z80 program (the SDK's frame kernel) that runs one
-//           list of video and sound writes every TV frame and reports the
-//           controller. cvf_start() starts it; you never touch it again.
-//   core 0  is this file: one loop that never waits for long.
+// Controls: the stick is the d-pad, the left fire A, the right fire B, # or
+// * Option. A USB pad: d-pad or left stick, the bottom face button A, the
+// right one B, Start (+) Option.
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "pico/stdlib.h"
+#include "hardware/watchdog.h"
+#include "hardware/xip_cache.h"
 
-#include "cvdiag.h"             // a crash becomes a note on the menu's bottom line
-#include "cvframes.h"           // the console: cvf_*
-#include "font8.h"              // the menu's 8x8 font, ASCII 32-95
-#include "gbkernel.h"           // made by the build: the frame kernel
-#include "handoff.h"            // made by the build: the ROM that parks the console between firmwares
-#include "cvinput.h"            // player 1: the console's controller and USB pad 1
-#include "cvusb.h"              // the USB port: pads
-#include "cvpsram.h"            // the 8 MB PSRAM
-#include "cvsd.h"               // the card: cvsd_*, and fsro.h's files and folders
+#include "cvdiag.h"
+#include "cvframes.h"
+#include "cvinput.h"
+#include "cvpsram.h"
+#include "cvsd.h"
+#include "cvusb.h"
+#include "font8.h"
+#include "gbkernel.h"
+#include "handoff.h"
 
-#define NAME "Neo Geo Pocket Color"
-#define BY   "Parrot Cart"
+#include "nescv.h"
+#include "ngpcv.h"
 
-// ---- the screen: 24 rows of 28 characters -------------------------------------------------
-// Each thing shown has its row. say() fills a row; picture() shows the rows.
-// The font has capitals, digits and ! # & ' ( ) * + , - . / : ? _ (the rest
-// show as ?).
-enum {
-    ROW_TITLE = 1, ROW_BY = 2, ROW_STICK = 4, ROW_KEYPAD = 5, ROW_USB = 7, ROW_PAD = 9,
-    ROW_PSRAM = 16, ROW_SAVE = 17, ROW_FILE = 19, ROW_FILE_SIZE = 20, ROW_RESET = 22,
-};
-#define ROWS 24
-#define COLS 28                 // (the TV cuts the edges: 2 characters each side are left off)
-static char text[ROWS][COLS + 1];
-// (this picture is in one color; these are the console's numbers for them)
-enum { C_BLACK = 1, C_LGREEN = 3, C_LRED = 9, C_LYELLOW = 11, C_GRAY = 14, C_WHITE = 15 };
+#include "neopop.h"
+#include "bios.h"
+#include "flash.h"
+#include "gfx.h"
+#include "interrupt.h"
+#include "mem.h"
+#include "sound.h"
+#include "Z80_interface.h"
 
-static void __attribute__((format(printf, 3, 4))) say(int row, uint8_t color, const char *fmt, ...) {
+#define VERSION "0.1.0"
+
+enum { C_BLACK = 1, C_DBLUE = 4, C_LBLUE = 5, C_LRED = 9, C_LYELLOW = 11, C_GRAY = 14, C_WHITE = 15 };
+
+// ---- the PSRAM ----------------------------------------------------------------------------
+#define ROM_MAX   0x400000u     // 32 Mbit, the biggest cartridge
+#define NGF_AT    0x480000u     // the .ngf, made and read here (flash.c)
+#define NGF_MAX   0x21000u      // 128K of flash blocks and their headers
+#define BIOS_AT   0x7F0000u     // the BIOS image (bios_install)
+
+// ---- the console, a list a TV frame ---------------------------------------------------------
+static nescv_t enc;
+static uint8_t list[NESCV_LIST_MAX];
+static size_t list_len;
+static bool list_pending;
+static uint32_t tv_seen;        // cvf_frames() when the last list was made
+static uint32_t late;           // TV frames that ran a list again (none new in time)
+static cvin_t in;
+static uint8_t ident[256];      // nescv's colour table: the bands are TMS9918 colours already
+static uint64_t pic_index;
+static uint8_t psg[11];
+static int npsg;
+
+static void make_psg(void);
+static void scr_offer(void);
+static bool scr_waiting;
+static uint8_t band[8][256];    // a band of the picture (the text screen's too)
+static bool borders_set;        // the black around the Pocket's screen is in nescv
+
+static bool watchdog_on;
+
+static void feed(void) {
+    if (watchdog_on) watchdog_update();
+}
+
+// Every pass, and from inside the emulator every 16 lines: the console's
+// task, the USB port, and a new list once a TV frame has begun.
+static void service(void) {
+    cvf_task(time_us_32());
+    cvusb_task();
+    feed();
+    if (list_pending && cvf_publish(list, list_len)) list_pending = false;
+    if (list_pending) return;
+    const uint32_t f = cvf_frames();
+    if (f == tv_seen) return;
+    if (tv_seen && f - tv_seen > 1) late += f - tv_seen - 1;
+    tv_seen = f;
+    uint8_t joy, fire, key;
+    cvf_input(&joy, &fire, &key);
+    cvin_frame(&in, joy, fire, key);
+    cvin_update(&in);
+    if (scr_waiting) scr_offer();
+    make_psg();
+    list_len = nescv_tv_frame(&enc, psg, npsg, list);
+    list_pending = !cvf_publish(list, list_len);
+}
+
+// ---- the text screen: messages, loading ------------------------------------------------------
+// 24 rows of 32 characters (the TV cuts 2 at each side), each its colour.
+static char scr[24][33];
+static uint8_t scr_colour[24];
+static int bar = -1;            // loading: a bar this many percent full (-1: none)
+
+static void scr_clear(void) {
+    memset(scr, 0, sizeof scr);
+    memset(scr_colour, C_WHITE, sizeof scr_colour);
+}
+
+static void __attribute__((format(printf, 3, 4))) scr_say(int row, uint8_t colour, const char *fmt, ...) {
     char s[64];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(s, sizeof s, fmt, ap);
     va_end(ap);
-    int i = 0;
-    for (; i < COLS && s[i]; i++) text[row][i] = s[i] >= 'a' && s[i] <= 'z' ? (char)(s[i] - 32) : s[i];   // the font is upper case
-    text[row][i] = 0;
-    (void)color;
-}
-
-static void leave_note(const char *s) {
-    cvf_note(s);                // the menu's bottom line when RESET takes the console back (32 characters at most)
-}
-
-// ---- player 1 ---------------------------------------------------------------------------
-static cvin_t in;
-static unsigned presses;
-
-static void player_step(void) {
-    cvin_update(&in);
-    const uint8_t pressed = cvin_pressed(&in);
-    const int key = cvin_key(&in);
-    // YOUR CODE: player 1. in.held (CVIN_UP, CVIN_FIRE_L ...) and in.key
-    // (0-9, CVIN_STAR, CVIN_HASH, -1) are what is down now; pressed and key
-    // what went down since the last step.
-    if (pressed || key >= 0) {
-        presses++;
-        static char note[33];
-        snprintf(note, sizeof note, "Neo Geo Pock: %u presses", presses);
-        leave_note(note);
+    int n = (int)strlen(s);
+    if (n > 28) n = 28;
+    memset(scr[row], 0, sizeof scr[row]);
+    const int at = (32 - n) / 2;
+    for (int i = 0; i < n; i++) {
+        char c = s[i];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+        scr[row][at + i] = c;
     }
-    const uint8_t h = in.held;
-    say(ROW_STICK, C_WHITE, "STICK %s%s%s%s FIRE %s%s", h & CVIN_UP ? "UP " : "", h & CVIN_DOWN ? "DOWN " : "",
-        h & CVIN_LEFT ? "LEFT " : "", h & CVIN_RIGHT ? "RIGHT " : "", h & CVIN_FIRE_L ? "L " : "", h & CVIN_FIRE_R ? "R" : "");
-    const char k = in.key < 0 ? '-' : in.key == CVIN_STAR ? '*' : in.key == CVIN_HASH ? '#' : (char)('0' + in.key);
-    say(ROW_KEYPAD, C_WHITE, "KEYPAD %c  PRESSES %u", k, presses);
+    scr_colour[row] = colour;
 }
 
-// ---- the USB port -----------------------------------------------------------------------
-static void usb_step(void) {
-    const cvusb_mode_t mode = cvusb_mode();
-    say(ROW_USB, mode == CVUSB_HOST || mode == CVUSB_DEVICE ? C_WHITE : C_LYELLOW, "USB %s", cvusb_mode_name(mode));
-}
-
-// ---- USB game pads ----------------------------------------------------------------------
-// Buttons by where they are: S the bottom face button (B on a Nintendo pad),
-// E the right one, W the left, N the top.
-static const char *const BUTTON[GP_BUTTONS] = {"UP", "DN", "LT", "RT", "S", "E", "W", "N", "L", "R",
-                                               "ZL", "ZR", "-", "+", "HOME", "CAP", "L3", "R3"};
-
-static void pads_step(void) {
-    for (int n = 0; n < CVUSB_PAD_MAX; n++) {
-        const int row = ROW_PAD + 3 * n;
-        const char *kind = cvusb_pad_kind(n);
-        gamepad_t p;
-        if (!cvusb_pad(n, &p)) {
-            say(row, C_GRAY, "PAD %d %s", n + 1, kind ? "STARTING" : "-");
-            say(row + 1, C_GRAY, "%s", "");
-            say(row + 2, C_GRAY, "%s", "");
-            continue;
-        }
-        // YOUR CODE: pad n. p.buttons: the GP_* held (gamepad.h); p.lx, p.ly,
-        // p.rx, p.ry: the sticks, -2048..2047, y up. Pad 1 is player 1 too.
-        char b[64] = "";
-        size_t at = 0;
-        for (int i = 0; i < GP_BUTTONS; i++)
-            if (p.buttons & 1u << i) at += (size_t)snprintf(b + at, sizeof b - at, "%s ", BUTTON[i]);
-        say(row, C_WHITE, "PAD %d %s", n + 1, kind ? kind : "");
-        say(row + 1, C_WHITE, "  %s", at ? b : "-");
-        say(row + 2, C_WHITE, "  L%+5d%+5d R%+5d%+5d", p.lx, p.ly, p.rx, p.ry);
-    }
-}
-
-// ---- the PSRAM --------------------------------------------------------------------------
-// 8 MB, the plugin's once cvpsram_init() says so: CVPSRAM_CACHED is a
-// uint8_t pointer to all of it (cvpsram.h). Here a word in each megabyte is
-// written and read back, once, at the start.
-static void psram_start(void) {
-    if (!cvpsram_init()) {
-        say(ROW_PSRAM, C_LRED, "PSRAM: NONE");
+// the screen as a picture, when nescv takes one (else at the next TV frame)
+static void scr_offer(void) {
+    if (!nescv_wants_picture(&enc) || enc.has_latest) {
+        scr_waiting = true;
         return;
     }
-    volatile uint32_t *w = CVPSRAM_UNCACHED;
-    for (uint32_t mb = 0; mb < 8; mb++) w[mb << 18] = 0xC0DE0000u | mb;
-    int good = 0;
-    for (uint32_t mb = 0; mb < 8; mb++) good += w[mb << 18] == (0xC0DE0000u | mb);
-    say(ROW_PSRAM, good == 8 ? C_WHITE : C_LRED, "PSRAM: %d MB OF 8 RIGHT", good);
-    // YOUR CODE: CVPSRAM_CACHED[0] to [CVPSRAM_SIZE - 1] are yours
-}
-
-// ---- the save file ----------------------------------------------------------------------
-// SAVE_FILE in SAVE_FOLDER, 512 bytes, found or made at the start. Its
-// layout is yours. Keep SAVE_MAGIC at its start, and change its last
-// character when the layout changes, so a new release can tell an old save.
-#define SAVE_FOLDER "/NGPC"
-#define SAVE_FILE   "NGPC.SAV"
-#define SAVE_MAGIC  "NGPC___1"
-typedef struct {
-    char magic[8];
-    uint32_t runs;              // how many times the plugin has started
-    // YOUR CODE: what your plugin keeps
-} save_t;
-static save_t save;
-static fs_t fs;                 // the file system's structures are big (an open file's map is 12K): static
-static fs_file_t save_f;
-static bool save_ok;
-static uint8_t sector[512];
-
-// Write `save` to the card, in place. A write takes milliseconds: call it
-// when there is something new to keep, not every step.
-static bool save_write(void) {
-    if (!save_ok) return false;
-    memset(sector, 0, sizeof sector);
-    memcpy(sector, &save, sizeof save);
-    return fs_write_sec(&fs, 0, sector) == FS_OK;
-}
-
-// Once, at the start: the card's start takes a second or so, with the
-// screen standing still.
-static void save_start(void) {
-    const char *why = NULL;
-    if (!cvsd_card_in()) {
-        why = "NO CARD";
-    } else if (!cvsd_init()) {
-        why = "THE CARD DIDN'T START";
-    } else if (fs_mount(&fs, cvsd_read) != FS_OK) {
-        why = "NO FAT OR EXFAT ON THE CARD";
-    } else {
-        fs_set_writer(&fs, cvsd_write);                     // without this the card is read-only
-        uint16_t name[16];                                  // the file system takes names as UTF-16
-        int n = 0;
-        for (; SAVE_FILE[n]; n++) name[n] = (uint8_t)SAVE_FILE[n];
-        bool made;
-        const int r = fs_create(&fs, SAVE_FOLDER, name, n, 512, &save_f, &made);   // found, or made with its size
-        if (r == FS_ENOFILE) {
-            why = "NO FOLDER " SAVE_FOLDER;
-        } else if (r != FS_OK || fs_open(&fs, &save_f) != FS_OK) {
-            why = "THE SAVE WON'T OPEN";
-        } else {
-            memcpy(save.magic, SAVE_MAGIC, 8);
-            if (!made && cvsd_read(fs_lba(&fs, 0), sector) && !memcmp(sector, SAVE_MAGIC, 8))
-                memcpy(&save, sector, sizeof save);         // it was there, and it is ours
-            save_ok = true;
-            save.runs++;
-            if (!save_write()) why = "THE SAVE DIDN'T WRITE";
-        }
-    }
-    if (why) say(ROW_SAVE, C_LRED, "SAVE: %s", why);
-    else say(ROW_SAVE, C_WHITE, "SAVE: RUN %lu, %s", (unsigned long)save.runs, SAVE_FILE);
-}
-
-// ---- the file it was opened with --------------------------------------------------------
-// Pressing A on one of its files (.ngc .ngp) in the card's folders starts
-// the plugin with that file: the menu puts its path, and where it is on the
-// card, in the launch block (cvlaunch.h). Started from the Plugins page,
-// the block has no path. Open the file with cvsd_open_launched(), not by
-// its path, because a character outside ASCII is ? in the path.
-static fs_t open_fs;            // (static: the file system's structures are big)
-static fs_file_t open_f;
-static uint8_t open_sector[512];
-
-// Once, at the start: the card's start takes a second or so, with the
-// screen standing still.
-static void open_start(void) {
-    const cvl_t *b = cvf_launch();                      // the launch block, or NULL
-    if (!b || !b->path[0]) {
-        say(ROW_FILE, C_GRAY, "FILE -");
-        say(ROW_FILE_SIZE, C_GRAY, "  PICK ONE IN THE MENU");
-        return;
-    }
-    const char *slash = strrchr(b->path, '/');
-    const char *name = slash ? slash + 1 : b->path;
-    say(ROW_FILE, C_WHITE, "FILE %s", name);
-    static char note[33];
-    const int r = cvsd_open_launched(&open_fs, b, false, &open_f);    // false: it won't be written to
-    if (r != FS_OK) {
-        say(ROW_FILE_SIZE, C_LRED, "  %s", r == FS_EIO ? "THE CARD DIDN'T START" : "IT WON'T OPEN");
-        snprintf(note, sizeof note, "Can't open %.21s", name);
-        leave_note(note);
-        return;
-    }
-    // YOUR CODE: read the file. Sector k of it, 512 bytes, is at
-    // fs_lba(&open_fs, k) on the card (0 past its end). Here the first one
-    // is read. For a big file, read a few sectors a pass from the loop, so
-    // the loop keeps turning (the kit's examples/open-file).
-    const bool read = open_f.size == 0 || cvsd_read(fs_lba(&open_fs, 0), open_sector);
-    say(ROW_FILE_SIZE, read ? C_WHITE : C_LRED, "  %lu BYTES%s", (unsigned long)open_f.size, read ? "" : ", A READ FAILED");
-    snprintf(note, sizeof note, "Opened %.25s", name);
-    leave_note(note);
-}
-
-// ---- the step: every TV frame -----------------------------------------------------------
-static void step(void) {
-    player_step();
-    usb_step();
-    pads_step();
-    // YOUR CODE: your plugin's step
-}
-
-// ---- the picture ------------------------------------------------------------------------
-// The frame kernel sets up Graphics II: 768 names at $1800 say which tile
-// is at each 8x8 place, and each third of the screen has its own 256 tiles:
-// patterns at $0000, colors at $2000, 8 bytes a tile. Here tiles 32-95 are
-// the font, in each third, and a place's name is its character.
-//
-// want[] is the video memory the plugin wants and shown[] what the console
-// will hold once the lists sent so far have run. Each frame's list carries
-// as many of the bytes that differ as fit in its time (the kit's examples/frames).
-#define NAMES    0x1800
-#define SPRITES  0x1B00         // (the sprites' tables, to $1FFF: not written)
-#define COLORS   0x2000
-#define VRAM_END 0x3800
-static uint8_t want[VRAM_END], shown[VRAM_END];
-
-static void picture_start(void) {
-    for (int third = 0; third < 3; third++)
-        for (int ch = 32; ch < 96; ch++)
-            for (int r = 0; r < 8; r++) {
-                const int i = third * 0x800 + ch * 8 + r;
-                want[i] = font8[ch - 32][r];
-                want[COLORS + i] = 0xF0 | C_BLACK;      // white on black
-                shown[i] = (uint8_t)~want[i];           // what the console has there isn't known: send it
-                shown[COLORS + i] = (uint8_t)~want[COLORS + i];
-            }
-    memset(shown + NAMES, 0xFF, 768);
-}
-
-// The whole picture, every frame
-static void picture(void) {
-    // YOUR CODE: your picture. This one is the rows of text.
-    for (int r = 0; r < ROWS; r++) {
-        const int n = (int)strlen(text[r]);
+    uint8_t (*b)[256] = band;           // (the picture's band: no picture is being drawn)
+    borders_set = false;
+    for (int r = 0; r < 24; r++) {
+        memset(b, C_BLACK, sizeof band);
         for (int col = 0; col < 32; col++) {
-            const int i = col - 2;                      // two places each side: the TV cuts the edges
-            const char ch = i >= 0 && i < n ? text[r][i] : ' ';
-            want[NAMES + 32 * r + col] = (uint8_t)(ch >= 32 && ch < 96 ? ch : '?');
+            int c = (unsigned char)scr[r][col];
+            if (!c || c == ' ') continue;
+            if (c < 32 || c > 95) c = '?';
+            for (int y = 0; y < 8; y++) {
+                const uint8_t g = font8[c - 32][y];
+                for (int x = 0; x < 8; x++)
+                    if (g >> (7 - x) & 1) b[y][col * 8 + x] = scr_colour[r];
+            }
         }
+        if (bar >= 0 && r == 16) {              // the loading bar (the font has no %)
+            for (int y = 1; y < 7; y++) {
+                memset(&b[y][76], C_GRAY, 104);
+                memset(&b[y][77], C_BLACK, 102);
+                if (y > 1 && y < 6 && bar) memset(&b[y][78], C_WHITE, (size_t)bar);
+            }
+        }
+        nescv_band(&enc, r, &b[0][0], 256, ident);
+    }
+    nescv_band_done(&enc, ++pic_index, C_BLACK);
+    scr_waiting = false;
+}
+
+static char game[33];           // the file's name, for the screens
+
+static void message(const char *head, const char *l1, const char *l2) {
+    scr_clear();
+    scr_say(5, C_LBLUE, "NEO GEO POCKET");
+    scr_say(6, C_LBLUE, "COLOR");
+    if (game[0]) scr_say(10, C_WHITE, "%s", game);
+    scr_say(13, C_LYELLOW, "%s", head);
+    if (l1) scr_say(16, C_GRAY, "%s", l1);
+    if (l2) scr_say(17, C_GRAY, "%s", l2);
+    scr_say(22, C_DBLUE, "RESET: BACK TO THE MENU");
+    scr_offer();
+}
+
+static void __attribute__((noreturn)) fail(const char *why, const char *more, const char *menu_note) {
+    bar = -1;
+    message("IT CAN'T RUN", why, more);
+    if (menu_note) cvf_note(menu_note);
+    for (;;) service();
+}
+
+static const char *fs_why(int r) {
+    switch (r) {
+    case FS_EIO:     return cvsd_card_in() ? "THE CARD DIDN'T ANSWER" : "NO CARD IN THE SLOT";
+    case FS_ENOFS:   return "NO FAT OR EXFAT ON THE CARD";
+    case FS_ENOFILE: return "THE FILE IS EMPTY OR GONE";
+    case FS_ECHAIN:  return "ITS CLUSTERS ARE BROKEN";
+    case FS_EFRAG:   return "IT'S IN TOO MANY PIECES";
+    default:         return "THE CARD'S FILE SYSTEM IS ODD";
     }
 }
 
-// What each command costs in Z80 cycles (gbkernel.asm's header)
-#define FRAME_T     (262 * 228)
-#define BLANK_T     (70 * 228)
-#define BLANK_LIMIT (BLANK_T - 2000)    // the first part must end inside the blank...
-#define LIST_LIMIT  (FRAME_T - 4000)    // ...and the list well inside the frame
-#define RUN_T       106
-#define PSG_T(n)    (75 + 52 * (n))     // with the ~29 T the sound chip holds the Z80 for at each byte
-#define END_T       54
-static uint8_t list[CVF_LIST_MAX];
-static size_t len;
-static uint32_t cost, cursor;
+// ---- the game's file --------------------------------------------------------------------------
+static fs_t fs;                 // (static: big)
+static fs_file_t rom_file;
+static char rom_dir[sizeof CVL_BLOCK->path];   // its folder ("" the top)
+static uint32_t sec[128];
 
-// The bytes of want[] that differ from shown[], as runs, until `limit`
-// cycles are used up at per_byte cycles a byte. Everything in a list must
-// be safe to run twice: with nothing new, the console runs the last again.
-static void diff(uint32_t limit, uint32_t per_byte) {
-    for (uint32_t scanned = 0; scanned < VRAM_END;) {
-        if (cursor == SPRITES) cursor = COLORS;
-        const uint32_t i = cursor, end = i < NAMES ? NAMES : i < SPRITES ? SPRITES : VRAM_END;
-        if (want[i] == shown[i]) {
-            cursor = (cursor + 1) % VRAM_END;
-            scanned++;
-            continue;
+// the file into the PSRAM, a sector at a time, serving the console between
+static void read_rom(void) {
+    const uint32_t n = (uint32_t)rom_file.size;
+    int shown = -1;
+    for (uint32_t at = 0; at < n; at += 512) {
+        const uint32_t lba = fs_lba(&fs, at / 512);
+        if (!lba || !cvsd_read(lba, (uint8_t *)sec)) fail("A CARD READ FAILED", NULL, "NGPC: a card read failed");
+        volatile uint32_t *d = CVPSRAM_UNCACHED + at / 4;
+        for (int i = 0; i < 128; i++) d[i] = sec[i];
+        const int pc = (int)((uint64_t)at * 100 / n);
+        if (pc / 5 != shown / 5) {
+            shown = pc;
+            bar = pc;
+            message("LOADING", NULL, NULL);
         }
-        if (cost + RUN_T + per_byte > limit) return;
-        // a run from here: up to 255 bytes, to the table's end, while the
-        // time lasts, stopping at 4 bytes in a row that are right already
-        uint32_t n = 0, same = 0;
-        while (n < 255 && i + n < end && cost + RUN_T + per_byte * (n + 1) <= limit) {
-            same = want[i + n] == shown[i + n] ? same + 1 : 0;
-            if (same == 4) break;
-            n++;
-        }
-        n -= same == 4 ? 3 : same;                      // not the right ones at its end
-        list[len++] = 1;
-        list[len++] = (uint8_t)i;
-        list[len++] = (uint8_t)(i >> 8 | 0x40);
-        list[len++] = (uint8_t)n;
-        memcpy(list + len, want + i, n);
-        memcpy(shown + i, want + i, n);                 // it will be so, once this list has run
-        len += n;
-        cost += RUN_T + per_byte * n;
-        cursor = (i + n) % VRAM_END;
-        scanned += n;
+        service();
+    }
+    // the rest of its last 64K bank and a little: 0, as NeoPop reads past the end
+    volatile uint32_t *d = CVPSRAM_UNCACHED;
+    const uint32_t end = ((n + 0xFFFF) & ~0xFFFFu) + 16;
+    uint32_t w = n / 4;
+    if (n & 3) {                                // the last word's bytes past the end
+        const uint32_t keep = (1u << 8 * (n & 3)) - 1;
+        d[w] &= keep;
+        w++;
+    }
+    for (; w < end / 4; w++) d[w] = 0;
+    xip_cache_invalidate_all();
+    bar = -1;
+}
+
+// ---- saves: the game's flash, as NeoPop's .ngf next to the game ----------------------------
+#define SAVE_QUIET_US 1000000   // written once the flash has been left alone this long
+static uint16_t ngf_nm[FS_LNAME];
+static int ngf_n;               // 0: no saves (no name)
+static bool ngf_have;           // the .ngf was there and read
+static uint32_t ngf_len;
+static uint32_t ngf_hash[NGF_MAX / 512];
+static bool save_owed;
+static uint32_t save_change_t;
+static uint32_t saves, save_fails;
+static char save_msg[40] = "";
+
+static uint32_t sec_hash(const uint8_t *p) {
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < 512; i++) h = (h ^ p[i]) * 16777619u;
+    return h;
+}
+
+// the .ngf's name, and the file into flash_file if it's there
+static void saves_start(void) {
+    flash_file = CVPSRAM_CACHED + NGF_AT;
+    flash_file_max = NGF_MAX;
+    static uint16_t nm[FS_LNAME];
+    const int n = fs_name16(&fs, rom_dir, rom_file.first_clus, nm, FS_LNAME - 1);
+    if (n <= 0) { snprintf(save_msg, sizeof save_msg, "no saves: odd name"); return; }
+    int stem = n;
+    for (int i = 0; i < n; i++) if (nm[i] == '.') stem = i;
+    if (stem + 4 > FS_LNAME - 1) { snprintf(save_msg, sizeof save_msg, "no saves: long name"); return; }
+    memcpy(ngf_nm, nm, (size_t)stem * 2);
+    const char *ext = ".ngf";
+    for (int i = 0; i < 4; i++) ngf_nm[stem + i] = (uint16_t)ext[i];
+    ngf_n = stem + 4;
+    fs_file_t f;
+    bool made;
+    const int r = fs_create(&fs, rom_dir, ngf_nm, ngf_n, 0, &f, &made);
+    if (r == FS_ENOFILE) { snprintf(save_msg, sizeof save_msg, "no .ngf yet"); return; }
+    if (r || fs_open(&fs, &f)) { snprintf(save_msg, sizeof save_msg, ".ngf won't open: not used"); ngf_n = 0; return; }
+    const uint32_t len = (uint32_t)(f.size < NGF_MAX ? f.size : NGF_MAX);
+    for (uint32_t k = 0; k * 512 < len; k++) {
+        const uint32_t lba = fs_lba(&fs, k);
+        if (!lba || !cvsd_read(lba, (uint8_t *)sec)) { snprintf(save_msg, sizeof save_msg, ".ngf didn't read: unused"); ngf_n = 0; return; }
+        memcpy(flash_file + k * 512, sec, 512);
+        ngf_hash[k] = sec_hash((const uint8_t *)sec);
+        service();
+    }
+    ngf_have = true;
+    ngf_len = len;
+    snprintf(save_msg, sizeof save_msg, ".ngf read, %lu bytes", (unsigned long)len);
+}
+
+BOOL system_io_flash_read(_u8 *buffer, _u32 n) {
+    if (!ngf_have || n > ngf_len) return FALSE;
+    if (buffer != flash_file) memcpy(buffer, flash_file, n);
+    return TRUE;
+}
+
+// flash_commit(): the .ngf made in flash_file, n bytes (NULL: too big)
+BOOL system_io_flash_write(_u8 *buffer, _u32 n) {
+    if (!ngf_n) return FALSE;
+    if (!buffer) { save_fails++; snprintf(save_msg, sizeof save_msg, "save too big: %lu", (unsigned long)n); return FALSE; }
+    const uint32_t size = (n + 0x3FFF) & ~0x3FFFu;  // in 16K steps
+    fs_file_t f;
+    bool made;
+    int r = fs_create(&fs, rom_dir, ngf_nm, ngf_n, size, &f, &made);
+    if (!r && !made && f.size < n) {             // too small for it now: made again, bigger
+        r = fs_delete(&fs, rom_dir, ngf_nm, ngf_n);
+        if (!r) r = fs_create(&fs, rom_dir, ngf_nm, ngf_n, size, &f, &made);
+    }
+    if (r || fs_open(&fs, &f)) { save_fails++; snprintf(save_msg, sizeof save_msg, ".ngf can't be made (%d)", r); return FALSE; }
+    if (made) memset(ngf_hash, 0, sizeof ngf_hash);
+    const uint32_t secs = (n + 511) / 512;
+    for (uint32_t k = 0; k < secs; k++) {
+        uint8_t *b = (uint8_t *)sec;
+        const uint32_t take = n - k * 512 < 512 ? n - k * 512 : 512;
+        memset(b, 0, 512);
+        memcpy(b, buffer + k * 512, take);
+        const uint32_t h = sec_hash(b);
+        if (!made && h == ngf_hash[k]) continue;
+        if (fs_write_sec(&fs, k, b)) { save_fails++; snprintf(save_msg, sizeof save_msg, "the .ngf didn't write"); return FALSE; }
+        ngf_hash[k] = h;
+        service();
+    }
+    saves++;
+    snprintf(save_msg, sizeof save_msg, "saved, %lu bytes", (unsigned long)n);
+    return TRUE;
+}
+
+// each Pocket frame: the save once the game has left its flash alone a while
+static void saves_service(uint32_t now) {
+    if (flash_dirty) {
+        flash_dirty = FALSE;
+        save_owed = true;
+        save_change_t = now;
+    }
+    if (save_owed && now - save_change_t > SAVE_QUIET_US) {
+        save_owed = false;
+        flash_commit();
     }
 }
 
-// ---- the sound ----------------------------------------------------------------------------
-// The sound chip's ten bytes: tone low, tone high and volume for voices 0
-// to 2, then the noise's volume (a volume's low 4 bits: 0 loudest, 15 off).
-// Every list carries all of them, changed or not. Now and then the console
-// reads a byte from the cart wrong, and a register written only once would
-// keep the wrong value, a drone, until RESET.
-static uint8_t psg[10] = {0x80, 0x00, 0x9F, 0xA0, 0x00, 0xBF, 0xC0, 0x00, 0xDF, 0xFF};   // all off
-
-static void sound(void) {
-    // YOUR CODE: your sound, into psg[]. Make it about as loud as an
-    // ordinary ColecoVision cartridge (docs/testing.md, "How loud").
-    list[len++] = 2;
-    list[len++] = sizeof psg;
-    memcpy(list + len, psg, sizeof psg);
-    len += sizeof psg;
-    cost += PSG_T(sizeof psg);
+static void going_back(void) {
+    if (save_owed || flash_dirty) {
+        save_owed = false;
+        flash_commit();
+    }
 }
 
-// ---- the start, and the loop ------------------------------------------------------------
-static void rows_start(void) {
-    say(ROW_TITLE, C_LYELLOW, "%s", NAME);
-    say(ROW_BY, C_GRAY, "BY %s", BY);
-    say(ROW_RESET, C_GRAY, "RESET: BACK TO THE MENU");
+// ---- the rest of NeoPop's system side ------------------------------------------------------
+void system_message(char *m, ...) { (void)m; }
+char *system_get_string(STRINGS s) { (void)s; return ""; }
+void system_sound_chipreset(void) { sound_init(44100); }
+void system_sound_silence(void) {}
+BOOL system_comms_read(_u8 *b) { (void)b; return FALSE; }
+BOOL system_comms_poll(_u8 *b) { (void)b; return FALSE; }
+void system_comms_write(_u8 d) { (void)d; }
+BOOL system_io_rom_read(char *f, _u8 *b, _u32 n) { (void)f; (void)b; (void)n; return FALSE; }
+BOOL system_io_state_read(char *f, _u8 *b, _u32 n) { (void)f; (void)b; (void)n; return FALSE; }
+BOOL system_io_state_write(char *f, _u8 *b, _u32 n) { (void)f; (void)b; (void)n; return FALSE; }
+
+static uint32_t dac_writes;
+void system_dac_write(_u8 v) { (void)v; dac_writes++; }
+
+// The clock: the cart has none, so 2026-01-01 00:00 (a Thursday) and the
+// time since the start
+static uint8_t bcd(int v) { return (uint8_t)((v / 10) << 4 | v % 10); }
+void system_rtc(_u8 t[7]) {
+    const uint32_t s = time_us_32() / 1000000u;
+    const int day = (int)(s / 86400) % 28;
+    t[0] = bcd(26);
+    t[1] = bcd(1);
+    t[2] = bcd(1 + day);
+    t[3] = bcd((int)(s / 3600 % 24));
+    t[4] = bcd((int)(s / 60 % 60));
+    t[5] = bcd((int)(s % 60));
+    t[6] = (uint8_t)((26 % 4) << 4 | (4 + day) % 7);
 }
 
+// the controls, as the Pocket's 0x6F82: up 1, down 2, left 4, right 8, A
+// 0x10, B 0x20, Option 0x40
+static uint8_t buttons(void) {
+    const uint8_t h = in.held;
+    uint8_t b = 0;
+    if (h & CVIN_UP) b |= 0x01;
+    if (h & CVIN_DOWN) b |= 0x02;
+    if (h & CVIN_LEFT) b |= 0x04;
+    if (h & CVIN_RIGHT) b |= 0x08;
+    if (h & CVIN_FIRE_L) b |= 0x10;
+    if (h & CVIN_FIRE_R) b |= 0x20;
+    if (in.key == CVIN_HASH || in.key == CVIN_STAR) b |= 0x40;
+    gamepad_t p;
+    if (cvusb_pad(0, &p) && (p.buttons & GP_PLUS)) b |= 0x40;
+    if ((b & 0x03) == 0x03) b &= (uint8_t)~0x03;   // (a pad can't press both ways)
+    if ((b & 0x0C) == 0x0C) b &= (uint8_t)~0x0C;
+    return b;
+}
+
+void system_VBL(void) { ram[0x6F82] = buttons(); }
+
+// ---- the picture: bands of 8 lines into nescv -----------------------------------------------
+// The Pocket's screen is cells 6-25 of rows 2-20; the black around it goes
+// into nescv once (and again after a text screen), and each picture after
+// that is only the Pocket's cells (nescv_band_cols).
+static uint8_t black_row[256];
+static bool drawing;
+static uint32_t pictures;
+// Behind (more frames due than this one): a frame with no picture costs
+// about half as much, so up to MAX_SKIP frames in a row go without one,
+// and the game keeps its speed where it can.
+#define MAX_SKIP 2
+static bool behind;
+static uint8_t undrawn;         // frames since the last picture
+
+void system_draw_line(_u8 line) {
+    ngpcv_line(line, &band[line & 7][NGPCV_X]);
+    if ((line & 7) == 7)
+        nescv_band_cols(&enc, NGPCV_Y / 8 + (line >> 3), &band[0][0], 256, NULL, NGPCV_X / 8, (NGPCV_X + NGPCV_W) / 8);
+}
+
+// the end of each line (line is the next one)
+void system_line(_u8 line) {
+    if (line == 0) {
+        // a picture if nescv will take one, and the last one offered has gone in
+        drawing = nescv_wants_picture(&enc) && !enc.has_latest && !(behind && undrawn < MAX_SKIP);
+        undrawn = drawing ? 0 : (uint8_t)(undrawn < 255 ? undrawn + 1 : 255);
+        gfx_draw_on = drawing;
+        if (drawing) {
+            nescv_band_start(&enc);
+            if (!borders_set) {
+                for (int r = 0; r < NESCV_ROWS; r++) nescv_band_cols(&enc, r, black_row, 0, ident, 0, NESCV_COLS);
+                borders_set = true;
+            }
+        }
+    } else if (line == SCREEN_HEIGHT && drawing) {
+        nescv_band_done(&enc, ++pic_index, C_BLACK);
+        drawing = false;
+        gfx_draw_on = FALSE;
+        pictures++;
+    }
+    if ((line & 15) == 0) service();
+}
+
+// ---- the sound: the T6W28 on the SN76489 -----------------------------------------------------
+// NeoPop plays the tones from the chip at 0xA1 (the Z80's 0x4001) and the
+// noise from the one at 0xA0 (0x4000). The Pocket's chip runs at 3.072
+// MHz, the ColecoVision's at 3.579545: a tone's period goes up to match,
+// and one too low for the SN76489 goes up an octave. Every list carries
+// all ten bytes; the noise's control only when it changes (writing it
+// restarts the noise).
+static int sent_noise = -1;
+
+static uint16_t cv_period(int r) {
+    uint32_t p = ((uint32_t)(r ? r : 1) * 3579545u + 1536000u) / 3072000u;
+    while (p > 1023) p = (p + 1) / 2;
+    return (uint16_t)(p ? p : 1);
+}
+
+static void make_psg(void) {
+    uint16_t per[3];
+    uint8_t att[4];
+    for (int k = 0; k < 3; k++) {
+        per[k] = cv_period(toneChip.Register[2 * k] & 0x3FF);
+        att[k] = (uint8_t)(toneChip.Register[2 * k + 1] & 15);
+    }
+    const int r6 = noiseChip.Register[6] & 7;
+    att[3] = (uint8_t)(noiseChip.Register[7] & 15);
+    int ctl = 0xE0 | r6;
+    if ((r6 & 3) == 3 && att[3] != 15) {
+        // the noise at its chip's tone 2's rate: the SN76489's tone 2 if
+        // that's silent, else the fixed rate nearest (512, 1024 or 2048
+        // clocks a shift: tone periods 16, 32, 64)
+        const uint16_t p2 = cv_period(noiseChip.Register[4] & 0x3FF);
+        if (att[2] == 15) {
+            per[2] = p2;
+        } else if (per[2] != p2) {
+            const int rate = p2 < 23 ? 0 : p2 < 45 ? 1 : 2;
+            ctl = 0xE0 | (r6 & 4) | rate;
+        }
+    }
+    int n = 0;
+    for (int k = 0; k < 3; k++) {
+        psg[n++] = (uint8_t)(0x80 | k << 5 | (per[k] & 15));
+        psg[n++] = (uint8_t)(per[k] >> 4 & 0x3F);
+        psg[n++] = (uint8_t)(0x90 | k << 5 | att[k]);
+    }
+    if (ctl != sent_noise) {
+        psg[n++] = (uint8_t)ctl;
+        sent_noise = ctl;
+    }
+    psg[n++] = (uint8_t)(0xF0 | att[3]);
+    npsg = n;
+}
+
+// ---- the numbers: the menu's note when RESET takes the console back --------------------------
+// "NGPC 98% 24P 3L 19MS": the Pocket frames run as a share of the TV
+// frames, the pictures shown a second (both over the last 4 seconds or
+// so), the TV frames whose list came late (since the start), and the
+// slowest Pocket frame in milliseconds (over the same 4 seconds).
+static uint32_t emu_frames, w_tv0, w_emu0, w_pic0, slowest_us;
+static char note[33];
+
+static void update_note(void) {
+    const uint32_t tv = tv_seen - w_tv0, emu = emu_frames - w_emu0, pic = enc.stats.shown - w_pic0;
+    if (tv < 240) return;
+    const unsigned pct = (unsigned)(emu * 100u / tv), pps = (unsigned)(pic * 60u / tv);
+    const unsigned ms = (unsigned)((slowest_us + 500) / 1000);
+    snprintf(note, sizeof note, "NGPC %u%% %uP %uL %uMS", pct > 999 ? 999 : pct, pps > 99 ? 99 : pps,
+             late > 9999 ? 9999u : (unsigned)late, ms > 999 ? 999 : ms);
+    if (save_fails) strncat(note, " SAVE!", sizeof note - strlen(note) - 1);
+    else if (saves) strncat(note, " S", sizeof note - strlen(note) - 1);
+    cvf_note(note);
+    w_tv0 = tv_seen;
+    w_emu0 = emu_frames;
+    w_pic0 = enc.stats.shown;
+    slowest_us = 0;
+}
+
+// ---- the start, and the loop ----------------------------------------------------------------
 int main(void) {
-    // First thing: the console is parked, waiting for a cartridge to appear.
     static const cvf_config_t cfg = {gbkernel_bin, GBKERNEL_BIN_LEN, handoff_bin, HANDOFF_BIN_LEN};
     cvf_start(&cfg);
     cvd_start();
-    picture_start();
     cvin_init(&in);
-    leave_note(NAME);
-    rows_start();
-    psram_start();
-    save_start();
-    open_start();
-    cvusb_start();              // after the kernel's start: a host, for what is plugged into the hub
+    cvf_note("NGPC " VERSION ": starting");
+    for (int i = 0; i < 256; i++) ident[i] = (uint8_t)(i & 15 ? i & 15 : C_BLACK);
+    memset(black_row, C_BLACK, sizeof black_row);
+    memset(band, C_BLACK, sizeof band);
+    nescv_init(&enc);
+    message("STARTING", NULL, NULL);
+    cvd_stage(1);
 
-    // YOUR CODE: set up your plugin here
+    const cvl_t *b = cvf_launch();
+    if (!b || !b->path[0]) fail("PICK A GAME IN THE MENU", ".NGC OR .NGP", "NGPC: pick a game in the menu");
+    const char *path = b->path, *slash = strrchr(path, '/');
+    const char *name = slash ? slash + 1 : path;
+    snprintf(game, sizeof game, "%.28s", name);
+    char *dot = strrchr(game, '.');
+    if (dot) *dot = 0;
+    if (slash) {
+        const size_t d = (size_t)(slash - path);
+        memcpy(rom_dir, path, d);
+        rom_dir[d] = 0;
+    }
+    message("LOADING", NULL, NULL);
+    if (!cvpsram_init()) fail("THE PSRAM DIDN'T ANSWER", NULL, "NGPC: no PSRAM");
+    const int r = cvsd_open_launched(&fs, b, true, &rom_file);   // (the card's start: up to 1.5 s)
+    service();
+    if (r != FS_OK) fail("THE GAME WON'T OPEN", fs_why(r), "NGPC: the game won't open");
+    if (rom_file.size < 0x100) fail("THAT FILE IS TOO SMALL", NULL, "NGPC: the file is too small");
+    if (rom_file.size > ROM_MAX) fail("THAT FILE IS TOO BIG", "4 MB AT MOST", "NGPC: the file is too big");
+    cvd_stage(2);
+    read_rom();
+    saves_start();
+    cvd_stage(3);
 
-    bool pending = false;       // a list is made and not taken yet
-    uint32_t seen = 0;
+    // the emulator
+    ngpcv_init();
+    bios = CVPSRAM_CACHED + BIOS_AT;
+    bios_install();
+    rom.data = CVPSRAM_CACHED;
+    rom.length = (uint32_t)rom_file.size;
+    snprintf((char *)rom.filename, sizeof rom.filename, "%s", name);
+    mem_map();
+    system_colour = COLOURMODE_AUTO;
+    language_english = TRUE;
+    mute = FALSE;
+    sound_init(44100);
+    rom_loaded();
+    reset();
+    cvf_on_exit(going_back);
+    cvusb_start();
+    cvd_stage(4);
+    watchdog_enable(4000, true);
+    watchdog_on = true;
+
+    // A frame for each TV frame. One that took too long is made up for
+    // by the next ones (back to back, with fewer pictures), up to 6 frames
+    // behind; past that the game slows down.
+    uint32_t emu_tv = tv_seen, last_note = 0;
     for (;;) {
-        const uint32_t t = time_us_32();
-        // Every pass: is the console still on, has RESET been pressed? On
-        // RESET this doesn't return: the cart goes back to the menu.
-        cvf_task(t);
-        cvusb_task();           // every pass: the USB port's work (it never waits)
-        // Never drop a list: shown[] already counts on it. Offer it until it is taken.
-        if (pending && cvf_publish(list, len)) pending = false;
-        if (pending || cvf_frames() == seen) continue;
-        seen = cvf_frames();                            // a TV frame has started: make the list for the next
-        uint8_t joy, fire, key;
-        cvf_input(&joy, &fire, &key);                   // the controller, as the console read it this frame
-        cvin_frame(&in, joy, fire, key);
-        step();
-        picture();
-        len = 0;
-        cost = 480;                                     // the kernel's own start of a frame
-        sound();                                        // the whole sound chip, every list
-        diff(BLANK_LIMIT, 23);                          // the blank part: 23 cycles a byte
-        list[len++] = 0;
-        cost += END_T;
-        diff(LIST_LIMIT, 31);                           // while the picture is drawn: 31
-        list[len++] = 0;
-        pending = true;
+        service();
+        if ((int32_t)(tv_seen - emu_tv) <= 0) continue;
+        if (tv_seen - emu_tv > 6) emu_tv = tv_seen - 6;
+        behind = tv_seen - emu_tv > 1;
+        emu_tv++;
+        const uint32_t t0 = time_us_32();
+        emulate_frame();
+        const uint32_t t1 = time_us_32();
+        if (t1 - t0 > slowest_us) slowest_us = t1 - t0;
+        emu_frames++;
+        saves_service(t1);
+        if (tv_seen - last_note >= 240) {
+            last_note = tv_seen;
+            update_note();
+        }
     }
 }

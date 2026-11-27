@@ -1,4 +1,3 @@
-#pragma GCC optimize("Ofast")
 //---------------------------------------------------------------------------
 // NEOPOP : Emulator as in Dreamland
 //
@@ -95,7 +94,7 @@ should stop "Gals Fighters" from writing all over itself.
 BOOL eepromStatusEnable = FALSE;
 static _u32 eepromStatus;	
 
-_u8 ram[1 + RAM_END - RAM_START];
+_u8 ram[0xC004];
 
 BOOL debug_abort_memory = FALSE;
 BOOL debug_mask_memory_error_messages = FALSE;
@@ -104,50 +103,46 @@ BOOL memory_unlock_flash_write = FALSE;
 BOOL memory_flash_error = FALSE;
 BOOL memory_flash_command = FALSE;
 
+// (Parrot Cart) The fast paths' tables and counters (mem.h)
+const _u8* mem_rd[256];
+_u32 mem_writes;
+BOOL gfx_pal_dirty = TRUE, gfx_spr_dirty = TRUE;
+
 //=============================================================================
 
-#ifdef NEOPOP_DEBUG
-static void memory_error(_u32 address, BOOL read)
+// (Parrot Cart) The reads that have no bank in mem_rd[]: the ROM's past its
+// end, the EEPROM status, nothing at all. Bank 0, the RAM, is read straight
+// (mem.h), so RAS.H (0x8008) is updated at each event instead (interrupt.c).
+void mem_map(void)
 {
-	debug_abort_memory = TRUE;
-
-	if (filter_mem)
-	{
-		if (debug_mask_memory_error_messages)
-			return;
-
-		if (read)
-			system_debug_message("Memory Exception: Read from %06X", address);
-		else
-			system_debug_message("Memory Exception: Write to %06X", address);
-	}
-}
+	int i;
+	memset(mem_rd, 0, sizeof(mem_rd));
+	mem_rd[0x00] = ram;
+#if defined(PICO_ON_DEVICE) && PICO_ON_DEVICE
+	if ((_u32)ram + 0x10000 > 0x20082000)	// (a read past ram[] would leave the SRAM)
+		mem_rd[0x00] = NULL;
 #endif
+	if (rom.data)
+	{
+		for (i = 0; i < 0x20 && (i << 16) < rom.length; i++)
+			mem_rd[0x20 + i] = rom.data + (i << 16);
+		for (i = 0; i < 0x20 && 0x200000 + (i << 16) < rom.length; i++)
+			mem_rd[0x80 + i] = rom.data + 0x200000 + (i << 16);
+	}
+	mem_rd[0xFF] = bios;
+}
 
-//=============================================================================
-
-static inline void* translate_address_read(_u32 address)
+static void* translate_address_read(_u32 address)
 {
 	address &= 0xFFFFFF;
 
-#ifdef NEOPOP_DEBUG
-
 	if (address == 0 && debug_mask_memory_error_messages == FALSE)
-	{ memory_error(address, TRUE); return NULL; }
+		return NULL;
 
-#endif
-
-	// ===================================
-
-	//RAS.H read (Simulated horizontal raster position)
-	if (address == 0x8008)
-		ram[0x8008] = (_u8)((abs(TIMER_HINT_RATE - (int)timer_hint)) >> 2);
-
-	if (address <= RAM_END) {
-        return ram + address;
-    }
-
-	// ===================================
+	if (address <= RAM_END)
+		return ram + address;
+	if (address <= 0xFFFF)
+		return NULL;
 
 	//Get EEPROM status?
 	if (eepromStatusEnable)
@@ -178,44 +173,28 @@ static inline void* translate_address_read(_u32 address)
 			return NULL;
 	}
 
-	// ===================================
-
 	//BIOS Access?
 	if ((address & 0xFF0000) == 0xFF0000)
 		return (void*)(bios + (address & 0xFFFF)); // BIOS ROM
-
-	// ===================================
 
 	//Signal a flash memory error
 	if (memory_unlock_flash_write)
 		memory_flash_error = TRUE;
 
-#ifdef NEOPOP_DEBUG
-	memory_error(address, TRUE);
-#endif
 	return NULL;
 }
 
 //=============================================================================
 
-static inline void* translate_address_write(_u32 address)
+static void* translate_address_write(_u32 address)
 {	
 	address &= 0xFFFFFF;
 
-#ifdef NEOPOP_DEBUG
-
 	if (address == 0 && debug_mask_memory_error_messages == FALSE)
-	{ memory_error(address, FALSE); return NULL; }
-
-#endif
-
-	// ===================================
-
+		return NULL;
 
 	if (address <= RAM_END)
 		return ram + address;
-
-	// ===================================
 
 	if (memory_unlock_flash_write)
 	{
@@ -248,7 +227,6 @@ static inline void* translate_address_write(_u32 address)
 			//Ignore EEPROM commands
 			if (address == 0x202AAA || address == 0x205555)
 			{
-	//			system_debug_message("%06X: Enable EEPROM command from %06X", pc, address);
 				memory_flash_command = TRUE;
 				return NULL;
 			}
@@ -256,7 +234,6 @@ static inline void* translate_address_write(_u32 address)
 			//Set EEPROM status reading?
 			if (address == 0x220000 || address == 0x230000)
 			{
-	//			system_debug_message("%06X: EEPROM status read from %06X", pc, address);
 				eepromStatusEnable = TRUE;
 				return NULL;
 			}
@@ -268,10 +245,7 @@ static inline void* translate_address_write(_u32 address)
 				
 				//Need to issue a new command before writing will work again.
 				memory_flash_command = FALSE;
-		
-	//			system_debug_message("%06X: Direct EEPROM write to %06X", pc, address & 0xFFFF00);
-	//			system_debug_stop();
-
+				
 				//Write to the rom itself.
 				if (address <= ROM_START + rom.length)
 					return rom.data + (address - ROM_START);
@@ -279,11 +253,6 @@ static inline void* translate_address_write(_u32 address)
 		}
 	}
 
-	// ===================================
-
-#ifdef NEOPOP_DEBUG
-	memory_error(address, FALSE);
-#endif
 	return NULL;
 }
 
@@ -292,6 +261,20 @@ static inline void* translate_address_write(_u32 address)
 void post_write(_u32 address)
 {
 	address &= 0xFFFFFF;
+
+	// (Parrot Cart) the picture's palettes or sprites changed (ngpcv.c)
+	if (address >= 0x8100 && address < 0x8400)
+	{
+		gfx_pal_dirty = TRUE;
+		return;
+	}
+	if ((address >= 0x8800 && address < 0x8900) || (address >= 0x8C00 && address < 0x8C40))
+	{
+		gfx_spr_dirty = TRUE;
+		return;
+	}
+	if (address >= 0x100)
+		return;
 
 	//Direct Access to Sound Chips
 	if ((*(_u16*)(ram + 0xb8)) == 0xAA55)
@@ -314,14 +297,24 @@ void post_write(_u32 address)
 		if ((TRUN & 0x08) == 0)		timer[3] = 0;
 	}
 
+	// (Parrot Cart) the timers' settings: bring them up to date after
+	// this instruction (interrupt.c)
+	if (address >= 0x20 && address <= 0x28)
+		timers_changed();
+
+	// (Parrot Cart) the Z80 let go or held (a write that reaches 0xB9)
+	if (address >= 0xB6 && address <= 0xB9)
+		Z80_power();
+
 	//z80 - NMI
 	if (address == 0xBA)
 		Z80_nmi();
 }
 
 //=============================================================================
+// (Parrot Cart) The slow paths of mem.h's loads and stores: NeoPop's own.
 
-__always_inline _u8 loadB(_u32 address)
+_u8 loadB_slow(_u32 address)
 {
 	_u8* ptr = translate_address_read(address);
 	if (ptr == NULL)
@@ -330,68 +323,83 @@ __always_inline _u8 loadB(_u32 address)
 		return *ptr;
 }
 
-__always_inline _u16 loadW(_u32 address)
+_u16 loadW_slow(_u32 address)
 {
-	_u8* ptr = translate_address_read(address);
-
-	if (ptr == NULL)
-		return 0;
-	else {
-        return (_u16)((ptr[1] << 8) + ( ptr[0] ));
-    }
-}
-
-__always_inline _u32 loadL(_u32 address)
-{
-
 	_u8* ptr = translate_address_read(address);
 	if (ptr == NULL)
 		return 0;
-	else {
-        return (_u32)((ptr[3] << 24) + (ptr[2] << 16) + (ptr[1] << 8) + (ptr[0]));
-    }
+	else
+		return (_u16)((ptr[1] << 8) + ( ptr[0] ));
 }
 
-//=============================================================================
-
-__always_inline void storeB(_u32 address, _u8 data)
+_u32 loadL_slow(_u32 address)
 {
+	_u8* ptr = translate_address_read(address);
+	if (ptr == NULL)
+		return 0;
+	else
+		return (_u32)((ptr[3] << 24) + (ptr[2] << 16) + (ptr[1] << 8) + (ptr[0]));
+}
+
+// (Parrot Cart) mem_writes counts a write that changed something: one
+// below 0x100 (the I/O registers, which act on a write) or to the flash
+// always, else one that changed the memory.
+// (Parrot Cart) the Z80 brought up to now before a write to what it
+// answers: 0xB9 (on, off), 0xBA (NMI), 0xBC (the shared byte)
+#define Z80_WATCH(address)	{ if ((address) - 0xB6u <= 0x06u) Z80_sync(); }
+
+void storeB_slow(_u32 address, _u8 data)
+{
+	address &= 0xFFFFFF;
+	Z80_WATCH(address);
 	_u8* ptr = translate_address_write(address);
-
-	//Write
 	if (ptr)
 	{
+		if (address >= 0x100 && address < 0x200000 && *ptr == data)
+			return;
 		*ptr = data;
 		post_write(address);
 	}
+	mem_writes++;
 }
 
-__always_inline void storeW(_u32 address, _u16 data)
+void storeW_slow(_u32 address, _u16 data)
 {
+	address &= 0xFFFFFF;
+	Z80_WATCH(address + 1);
 	_u8* ptr = translate_address_write(address);
-
-	//Write
+	mem_writes++;
 	if (ptr)
 	{
-//        printf("pc: 0x%x storeW 0x%x : 0x%x\r\n", pc, address, data);
-        ptr[0] = (data & 0x00ff);
-        ptr[1] = (data & 0xff00) >> 8;
+		if (address >= 0x100 && address < 0x200000 && ptr[0] == (data & 0xff) && ptr[1] == (data >> 8))
+		{
+			mem_writes--;
+			return;
+		}
+		ptr[0] = (data & 0x00ff);
+		ptr[1] = (data & 0xff00) >> 8;
 		post_write(address);
 	}
 }
 
-__always_inline void storeL(_u32 address, _u32 data)
+void storeL_slow(_u32 address, _u32 data)
 {
+	address &= 0xFFFFFF;
+	Z80_WATCH(address + 3);
 	_u8* ptr = translate_address_write(address);
-
-	//Write
+	mem_writes++;
 	if (ptr)
 	{
-//        printf("pc: 0x%x storeL 0x%x : 0x%x\r\n", pc, address, data);
-        ptr[0] = (data & 0x000000ff);
-        ptr[1] = (data & 0x0000ff00) >> 8;
-        ptr[2] = (data & 0x00ff0000) >> 16;
-        ptr[3] = (data & 0xff000000) >> 24;
+		if (address >= 0x100 && address < 0x200000 && ptr[0] == (data & 0xff) && ptr[1] == ((data >> 8) & 0xff) &&
+		    ptr[2] == ((data >> 16) & 0xff) && ptr[3] == (data >> 24))
+		{
+			mem_writes--;
+			return;
+		}
+		ptr[0] = (data & 0x000000ff);
+		ptr[1] = (data & 0x0000ff00) >> 8;
+		ptr[2] = (data & 0x00ff0000) >> 16;
+		ptr[3] = (data & 0xff000000) >> 24;
 		post_write(address);
 	}
 }
@@ -480,7 +488,7 @@ void reset_memory(void)
 		*(_u32*)(ram + 0x6C00) = 0x00FF970A;	//Start
 		*(_u16*)(ram + 0x6C04) = 0xFFFF;		//Catalog
 		*( _u8*)(ram + 0x6C06) = 0x00;			//Sub-Cat
-		sprintf(ram + 0x6C08, "NEOGEOPocket");	//bios rom 'Name'
+		memcpy(ram + 0x6C08, "NEOGEOPocket", 12);	//bios rom 'Name'
 
 		*(_u8*)(ram + 0x6C58) = 0x00;			//LO-EEPROM not present
 		*(_u8*)(ram + 0x6C59) = 0x00;			//HI-EEPROM not present

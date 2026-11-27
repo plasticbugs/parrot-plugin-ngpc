@@ -70,8 +70,13 @@ void interrupt(_u8 index);
 
 void reset_timers(void);
 
-//Call this after each instruction
-void updateTimers(_u8 cputicks);
+// (Parrot Cart) in place of updateTimers() after each instruction
+// (interrupt.c): after each, timer_hint and timer_acc go up by its states;
+// at TIMER_HINT_RATE, line_end(); when timer_acc >= timer_due, timers_sync().
+void line_end(void);
+void timers_sync(void);
+void timers_changed(void);		// a write to 0x20-0x28
+extern _s32 timer_acc, timer_due;
 
 //H-INT Timer
 extern _u32 timer_hint;

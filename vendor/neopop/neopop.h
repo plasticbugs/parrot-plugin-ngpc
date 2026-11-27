@@ -132,6 +132,9 @@
 	typedef unsigned long long	_u64;
 	typedef long long			_s64;
 
+#ifndef __always_inline
+#define __always_inline inline __attribute__((always_inline))
+#endif
 #ifndef max1
 #define max1(a,b) ((a)>(b)?(a):(b))
 #endif
@@ -225,7 +228,10 @@ RomHeader;
 #define RAM_START	0x000000
 #define RAM_END		0x00BFFF
 
-	extern _u8 ram[1 + RAM_END - RAM_START];
+	extern _u8 ram[0xC004];	// (Parrot Cart) and 4 bytes, for a long read at
+						// the end. Bank 0 is read straight (mem.h):
+						// a read of the nothing at 0xC000-0xFFFF
+						// gets what follows ram[], as open bus would.
 
 	extern RomInfo rom;
 
@@ -237,6 +243,19 @@ RomHeader;
 /*!	Emulate a single instruction with correct TLCS900h:Z80 timing */
 
 	void emulate(void);
+
+/*! (Parrot Cart) Emulate until the next vertical blank begins: one frame,
+	from the start of one VBL to the next. The Z80 runs a line at a time,
+	after the TLCS-900h's part of the line. system_line() is called at the
+	end of each of the 199 lines. */
+
+	void emulate_frame(void);
+	void system_line(_u8 line);
+
+/*! (Parrot Cart) The 64K BIOS image, made by bios_install() wherever the
+	system points this before it calls it (the cart's PSRAM). */
+
+	extern _u8* bios;
 
 /*! Call this function when a rom has just been loaded, it will perform
 	the system independent actions required. */
@@ -307,42 +326,28 @@ RomHeader;
 #define SCREEN_WIDTH	160
 #define SCREEN_HEIGHT	152
 
-	//16-bit Frame buffer: Format X4B4G4R4
-	extern _u16 cfb[256*256];
-
 	extern COLOURMODE system_colour;
 
-/*! Increased in 'interrupt.c', never more than system_frameskip_key */
+/*! (Parrot Cart) The system draws the picture itself, a line at a time:
+	when gfx_draw_on is set, system_draw_line(line) is called at the end
+	of each of the 152 lines, with the delayed settings (gfx.h) current.
+	(NeoPop's 16-bit frame buffer and its frame skipping are gone.) */
 
-	extern _u8 frameskip_count;
-
-		//=========================================
-
-/*! The system sets this value to the number of the frameskip keyframe */
-
-	extern _u8 system_frameskip_key;
-
+	extern BOOL gfx_draw_on;
+	void system_draw_line(_u8 line);
 
 //-----------------------------------------------------------------------------
 // Core <--> System-Sound Interface
 //-----------------------------------------------------------------------------
 
-	// Speed of DAC playback
-#define DAC_FREQUENCY		8000 //hz
-
 	extern BOOL mute;
 
-/*!	Fills the given buffer with sound data */
-
-	void sound_update(_u16* chip_buffer, int length_bytes);
-	void dac_update(_u8* dac_buffer, int length_bytes);
-
-/*! Initialises the sound chips using the given SampleRate */
+/*! (Parrot Cart) The sound chips are kept as registers only (sound.h),
+	which the system reads once a frame; the DAC's bytes go to
+	system_dac_write(). */
 
 	void sound_init(int SampleRate);
-
-	/*! Change the sample rate without resetting the sound chips */
-	void sound_set_rate(int SampleRate);
+	void system_dac_write(_u8 value);
 
 		//=========================================
 

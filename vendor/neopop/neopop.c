@@ -1,4 +1,3 @@
-#pragma GCC optimize("Ofast")
 //---------------------------------------------------------------------------
 // NEOPOP : Emulator as in Dreamland
 //
@@ -62,26 +61,16 @@ BOOL language_english;
 
 COLOURMODE system_colour;
 
-_u8 frameskip_count;
+_u32 tlcs_skipped;	// (Parrot Cart) states an idle loop passed at once
 
 //=============================================================================
 
 static BOOL debug_abort_instruction = FALSE;
 void instruction_error(char* vaMessage,...)
 {
-	char message[1000];
-	va_list vl;
-
-	va_start(vl, vaMessage);
-	vsprintf(message, vaMessage, vl);
-	va_end(vl);
-
-#ifdef NEOPOP_DEBUG
-	system_debug_message(message);
-	debug_abort_instruction = TRUE;
-#else
-	system_message("[PC %06X] %s", pc, message);
-#endif
+	// (Parrot Cart) no message: the cart has nowhere to show it (and
+	// vsprintf would bring in newlib's printf)
+	(void)vaMessage;
 }
 
 //=============================================================================
@@ -90,13 +79,36 @@ void instruction_error(char* vaMessage,...)
 
 void emulate(void)
 {
-	_u16 i;
-	
-	//Execute several instructions to boost performance
-//	for (i = 0; i < 640; i++)
+	_u8 c = TLCS900h_interpret();
+	timer_hint += c;
+	timer_acc += c;
+	tlcs_idle = FALSE;
+	if (timer_hint >= TIMER_HINT_RATE)
 	{
-		updateTimers(TLCS900h_interpret());
-		if (Z80ACTIVE) Z80EMULATE
+		Z80_line();
+		line_end();
+		system_line(ram[0x8009]);
+	}
+	else if (timer_acc >= timer_due)
+		timers_sync();
+}
+
+// (Parrot Cart) A frame: from the start of one vertical blank to the next.
+// Each line, the TLCS-900h runs its 515 states, then the Z80 its half of
+// them, then the line ends (interrupt.c). Where the TLCS-900h is in a loop
+// that only waits (TLCS900h_interpret.c says so: tlcs_idle), the time to
+// the next thing that can change what it reads (the line's end, or a
+// timer's tick) passes at once.
+void emulate_frame(void)
+{
+	for (;;)
+	{
+		TLCS900h_line();	// (TLCS900h_interpret.c)
+		Z80_line();
+		line_end();
+		system_line(ram[0x8009]);
+		if (ram[0x8009] == SCREEN_HEIGHT)
+			return;
 	}
 }
 

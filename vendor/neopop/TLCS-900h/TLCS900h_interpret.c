@@ -1,4 +1,3 @@
-#pragma GCC optimize("Ofast")
 //---------------------------------------------------------------------------
 // NEOPOP : Emulator as in Dreamland
 //
@@ -54,6 +53,7 @@
 */
 
 #include "neopop.h"
+#include <string.h>
 #include "TLCS900h_registers.h"
 #include "interrupt.h"
 #include "mem.h"
@@ -946,7 +946,139 @@ static void (*decode[256])() =
 
 //=============================================================================
 
-_u8 TLCS900h_interpret(void)
+// (Parrot Cart) Idle loops. A loop that ends in a jump back, run twice
+// from the same place with no change to the memory in between (mem.h
+// counts the writes that changed something) and with the same registers,
+// all four banks' of them, will go on doing the same until something
+// outside it changes: tlcs_idle says so, and emulate_frame() lets the
+// time pass to the next event at once. HALT does the same (NeoPop ran on
+// past it).
+BOOL tlcs_idle;
+static _u32 idle_pc = 0xFFFFFFFF, idle_writes, idle_sr, idle_bank[4][4], idle_gpr[4];
+static _u32 idle_hint;		// timer_hint, and the line, when the snapshot was taken
+static _u8 idle_line;
+extern _u32 tlcs_skipped;
+
+// (Parrot Cart) A loop that counts while it waits: INC 1,(count); CP
+// (flag),n; JR Z (or NZ) back to the INC, the flag set by an interrupt
+// (Cool Boarders, Shanghai Mini and Picture Puzzle measure their spare
+// time so). Nothing but the count changes, and nothing it reads, until
+// the next event (the line's end or a timer's tick): the time to it passes
+// at once, and the count goes up by the times round it would have gone.
+// at: the loop's start (the INC); c: the states once round it.
+static void counter_loop(_u32 at, _u32 c)
+{
+	_u32 p = at, cnt, flag;
+	const _u8 b0 = loadB(p);
+	if (b0 == 0xC1 || b0 == 0xD1) { cnt = loadW(p + 1); p += 3; }
+	else if (b0 == 0xC2 || b0 == 0xD2) { cnt = loadW(p + 1) | (_u32)loadB(p + 3) << 16; p += 4; }
+	else return;
+	if (loadB(p++) != 0x61)			// INC 1 (a byte, C1/C2, or a word, D1/D2)
+		return;
+	const _u8 b1 = loadB(p);
+	if (b1 == 0xC1) { flag = loadW(p + 1); p += 3; }
+	else if (b1 == 0xC2) { flag = loadW(p + 1) | (_u32)loadB(p + 3) << 16; p += 4; }
+	else return;
+	if (loadB(p) != 0x3F)			// CP (mem),#8
+		return;
+	p += 2;
+	const _u8 jr = loadB(p);
+	if ((jr != 0x66 && jr != 0x6E) || p + 2 + (_s8)loadB(p + 1) != at)
+		return;
+	const _u32 word = b0 >= 0xD0;
+	if (cnt < 0x100 || cnt + word > 0x7FFF || (flag >= cnt && flag <= cnt + word))
+		return;						// (the count in RAM, and not the flag)
+	_s32 n = TIMER_HINT_RATE - (_s32)timer_hint, t = timer_due - timer_acc;
+	if (t < n) n = t;
+	if (n <= 0 || c == 0)
+		return;
+	const _u32 k = (_u32)n / c;
+	if (!k)
+		return;
+	if (word)
+	{
+		const _u16 v = (_u16)(ram[cnt] | ram[cnt + 1] << 8) + (_u16)k;
+		ram[cnt] = (_u8)v;
+		ram[cnt + 1] = (_u8)(v >> 8);
+	}
+	else
+		ram[cnt] = (_u8)(ram[cnt] + k);
+	mem_writes++;
+	timer_hint += k * c;
+	timer_acc += (_s32)(k * c);
+	tlcs_skipped += k * c;
+}
+
+void tlcs_loop_check(void)
+{
+	// (words compared and copied here: newlib's memcmp goes a byte at a time)
+	const _u32* b = &gprBank[0][0];
+	_u32* ib = &idle_bank[0][0];
+	if (pc == idle_pc && mem_writes - idle_writes <= 1 && sr == idle_sr)
+	{
+		_u32 d = (gpr[0] ^ idle_gpr[0]) | (gpr[1] ^ idle_gpr[1]) | (gpr[2] ^ idle_gpr[2]) | (gpr[3] ^ idle_gpr[3]);
+		for (int i = 0; i < 16; i++)
+			d |= b[i] ^ ib[i];
+		if (!d)
+		{
+			if (mem_writes == idle_writes)
+			{
+				tlcs_idle = TRUE;
+				return;
+			}
+			if (ram[0x8009] == idle_line && timer_hint > idle_hint)
+				counter_loop(pc, timer_hint - idle_hint);
+		}
+	}
+	idle_pc = pc;
+	idle_writes = mem_writes;
+	idle_sr = sr;
+	idle_hint = timer_hint;
+	idle_line = ram[0x8009];
+	for (int i = 0; i < 4; i++)
+		idle_gpr[i] = gpr[i];
+	for (int i = 0; i < 16; i++)
+		ib[i] = b[i];
+}
+
+__attribute__((always_inline)) inline static _u8 interpret(void);
+_u8 TLCS900h_interpret(void) { return interpret(); }
+
+// (Parrot Cart) The TLCS-900h to the end of the line (neopop.c's
+// emulate_frame(), its loop here so that the instruction's first steps
+// are inlined in it): the timers brought up to date when one is due, and
+// an idle loop (tlcs_idle) let pass at once to the next of the two.
+extern _u32 tlcs_skipped;
+void TLCS900h_line(void)
+{
+	for (;;)
+	{
+#ifdef NGPC_PROF
+		{ extern void ngpc_prof(_u32); ngpc_prof(pc); }
+#endif
+		_u8 c = interpret();
+		timer_hint += c;
+		timer_acc += c;
+		if (tlcs_idle)
+		{
+			_s32 n = TIMER_HINT_RATE - (_s32)timer_hint, t = timer_due - timer_acc;
+			tlcs_idle = FALSE;
+			if (t < n) n = t;
+			if (n > 0)
+			{
+				timer_hint += n;
+				timer_acc += n;
+				tlcs_skipped += n;
+			}
+		}
+		if (timer_hint >= TIMER_HINT_RATE)
+			return;
+		if (timer_acc >= timer_due)
+			timers_sync();
+	}
+}
+
+__attribute__((always_inline)) inline static _u8 interpret(void)
 {
 	brCode = FALSE;
 
