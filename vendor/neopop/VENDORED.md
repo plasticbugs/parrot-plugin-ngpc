@@ -44,7 +44,9 @@ obvious.
   The writes that matter to the plugin set flags: palettes
   (`gfx_pal_dirty`), sprites (`gfx_spr_dirty`), the timers. A write to
   the Z80's control registers (0xB6-0xBC) first brings the Z80 up to the
-  same moment.
+  same moment. After a flash command at 0x220000 or 0x230000
+  the table is emptied until the status read that follows, so that read
+  still gets NeoPop's answer (0xFF, erased).
 - **interrupt.c, interrupt.h**: the timers are brought up to date only
   when one is due to tick or the game touches them (`timers_sync()`),
   not after every instruction. The line's end is `line_end()`.
