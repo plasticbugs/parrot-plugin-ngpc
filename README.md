@@ -35,13 +35,13 @@ Plays Neo Geo Pocket Color and Neo Geo Pocket games (`.ngc` and `.ngp` files) on
 - TinyUSB, by Ha Thach and contributors, MIT: <https://github.com/hathach/tinyusb>
 - Raspberry Pi Pico SDK, BSD 3-Clause: <https://github.com/raspberrypi/pico-sdk>
 
-The Z80 that plays the sound was written for this plugin and checked against MAME's (BSD 3-Clause) instruction by instruction.
+The Z80 that plays the sound was written for this plugin and checked against MAME's (BSD 3-Clause) instruction by instruction. It is MIT licensed, so other plugins can use it.
 
 Source: <https://github.com/plasticbugs/parrot-plugin-ngpc>
 
 ## License
 
-GPL-2.0-or-later. See `LICENSE`. `THIRD-PARTY.md` lists the parts that came from other projects, and `vendor/neopop/VENDORED.md` what was changed in NeoPop.
+GPL-2.0-or-later. See `LICENSE`. The Z80 (`src/ngpz80.c`, `src/ngpz80.h`) is MIT. `THIRD-PARTY.md` lists the parts that came from other projects, and `vendor/neopop/VENDORED.md` what was changed in NeoPop.
 
 ## Building
 

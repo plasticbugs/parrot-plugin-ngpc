@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Parrot Cart
 //
 // ngpz80: a small Z80 for the Neo Geo Pocket's sound CPU. The kit's lib/z80
