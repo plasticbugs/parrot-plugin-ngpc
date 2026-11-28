@@ -11,10 +11,12 @@
 #endif
 
 // The C library's attribute macros (newlib's and glibc's sys/cdefs.h, and
-// macOS's) that vendored code uses: NeoPop marks its memory functions
-// __always_inline.
+// macOS's) that vendored code uses. NeoPop marks its memory functions
+// __always_inline, some of them static in a header and some defined in one
+// file and called from others; MSVC's __forceinline would leave those out
+// of the link, so here they are plain functions.
 #ifndef __always_inline
-#define __always_inline __forceinline
+#define __always_inline
 #endif
 
 // GCC's builtins that plugins use, made from MSVC's own (clang-cl has GCC's).
