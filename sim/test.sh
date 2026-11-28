@@ -12,10 +12,9 @@
 # landing in it as a file; a file opened with --open.
 #
 #   sim/test.sh                 everything
-#   sim/test.sh sound sd-card   just those
+#   sim/test.sh neo-geo-pocket-color   just that
 #
-# The names: hello screen sound usb-gamepad usb-keyboard-mouse usb-midi-out
-# sd-card open-file frames samples two-controllers psram lua vdp usb. Pictures and
+# The names: neo-geo-pocket-color (the plugin, through test/ngpc.sh). Pictures and
 # logs: build-sim/test/.
 set -e
 # (on Windows, in Git Bash or MSYS2: C:/... paths throughout, and the shell
@@ -111,33 +110,18 @@ tree() {
     while [ $i -le 60 ]; do echo "Line $i of a story long enough to scroll, and to wrap around the screen's 30 columns." >> "$1/NOTES/Long story.txt"; i=$((i + 1)); done
 }
 
-# ---- the plugin in src/ (tools/new-plugin.py rewrites this part) ----
-# Each run fails on any rule the models see (test/host/host.c). With expect,
-# add what your plugin's log must show, as grep -E patterns:
-# its note ('note "Saved"'), PSG bytes ('psg 9F'), MIDI ('midi 90 3C').
+# ---- the plugin in src/ ----
+# It needs vendor/ (NeoPop) too, which the simulator takes with --src and
+# --include, so its checks are in test/ngpc.sh: with no game, as here, what
+# it says when there's nothing to play and when the file isn't a game; with
+# a game of yours (test/ngpc.sh GAME), that the game plays at full speed.
 if wanted neo-geo-pocket-color; then
-    run neo-geo-pocket-color "$kit/src" --ms 3000 --script "500:joy=up+fire 900:joy= 1200:key=5 1500:key= 2000:joy=fire2 2300:joy="
-    expect 'back to the menu'
-fi
-if wanted neo-geo-pocket-color-usb; then
-    run neo-geo-pocket-color-usb "$kit/src" --ms 4000 --script "2000:pad=south+l 2100:lstick=1500,-900 2200:rstick=-2048,2047 2400:pad=east+up 3800:snap=usb"
-    expect 'usb: the port is a host' 'back to the menu'
-fi
-if wanted neo-geo-pocket-color-card; then
-    run neo-geo-pocket-color-nocard "$kit/src" --ms 1500
-    expect 'back to the menu'
-    tree "$out/card"; mkdir -p "$out/card"'/NGPC'
-    for n in 1 2; do
-        run "neo-geo-pocket-color-card-folder-$n" "$kit/src" --card "$out/card" --ms 2500
-        expect 'back to the menu'
-    done
-    [ -f "$out/card"'/NGPC/NGPC.SAV' ] || fail "no /NGPC/NGPC.SAV in the card folder"   # (save_check reads its bytes: sim/test.sh)
-fi
-if wanted neo-geo-pocket-color-open; then
-    tree "$out/card"
-    run neo-geo-pocket-color-open-folder "$kit/src" --card "$out/card" --open "/A first file.txt" --ms 2500
-    expect 'back to the menu'
-    same_as neo-geo-pocket-color-open picture
+    echo "neo-geo-pocket-color: test/ngpc.sh"
+    if TMPDIR="$out" sh "$kit/test/ngpc.sh" >"$out/ngpc.txt" 2>&1; then
+        sed 's/^/  /' "$out/ngpc.txt"
+    else
+        sed 's/^/  /' "$out/ngpc.txt"; fail "test/ngpc.sh (above)"
+    fi
 fi
 # ---- the examples ----
 # (left out with examples/: tools/new-plugin.py --examples keeps them)
