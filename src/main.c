@@ -450,7 +450,18 @@ static uint16_t cv_period(int r) {
     return (uint16_t)(p ? p : 1);
 }
 
+// Until the emulator's chips are set up (sound_live), every list carries
+// silence: their registers are all 0 before that, and 0 is the loudest
+// volume, which buzzed through the loading screen.
+static bool sound_live;
+
 static void make_psg(void) {
+    if (!sound_live) {
+        static const uint8_t quiet[4] = {0x9F, 0xBF, 0xDF, 0xFF};
+        memcpy(psg, quiet, sizeof quiet);
+        npsg = (int)sizeof quiet;
+        return;
+    }
     uint16_t per[3];
     uint8_t att[4];
     for (int k = 0; k < 3; k++) {
@@ -494,6 +505,43 @@ static void make_psg(void) {
 static uint32_t emu_frames, w_tv0, w_emu0, w_pic0, slowest_us;
 static char note[33];
 
+#ifdef NGPC_BENCH
+// The 150 and 200 MHz test builds: the whole session since the game
+// started, "N200 100% 24P 0L 16.1/9.8MS": the Pocket frames run per TV
+// frame, pictures a second, late TV frames, and the average ms of work for
+// a Pocket frame with a picture / without one ("-" if there were none).
+#ifndef CVCART_CLOCK_MHZ
+#define CVCART_CLOCK_MHZ 150
+#endif
+static uint64_t b_draw_us, b_bare_us;
+static uint32_t b_draw, b_bare, b_tv0, b_emu0, b_pic0;   // (set as the game starts)
+
+static void b_ms(char *s, size_t n, uint64_t us, uint32_t frames) {
+    if (!frames) { snprintf(s, n, "-"); return; }
+    const unsigned d = (unsigned)((us + frames * 50u) / (frames * 100u));   // tenths of a ms
+    snprintf(s, n, "%u.%u", d / 10 > 99 ? 99u : d / 10, d % 10);
+}
+
+static void update_note(void) {
+    (void)w_tv0; (void)w_emu0; (void)w_pic0;
+    const uint32_t tv = tv_seen - b_tv0, emu = emu_frames - b_emu0, pic = enc.stats.shown - b_pic0;
+    if (!tv) return;
+    const unsigned pct = (unsigned)(emu * 100u / tv), pps = (unsigned)(pic * 60u / tv);
+    char d[8], u[8];
+    b_ms(d, sizeof d, b_draw_us, b_draw);
+    b_ms(u, sizeof u, b_bare_us, b_bare);
+    char s[64];
+    snprintf(s, sizeof s, "N%u %u%% %uP %uL %s/%sMS", (unsigned)CVCART_CLOCK_MHZ, pct > 999 ? 999 : pct,
+             pps > 99 ? 99 : pps, late > 9999 ? 9999u : (unsigned)late, d, u);
+    size_t n = strlen(s);                  // (the menu shows 32 characters)
+    if (n > sizeof note - 1) n = sizeof note - 1;
+    memcpy(note, s, n);
+    note[n] = 0;
+    if (save_fails) strncat(note, " SAVE!", sizeof note - strlen(note) - 1);
+    else if (saves) strncat(note, " S", sizeof note - strlen(note) - 1);
+    cvf_note(note);
+}
+#else
 static void update_note(void) {
     const uint32_t tv = tv_seen - w_tv0, emu = emu_frames - w_emu0, pic = enc.stats.shown - w_pic0;
     if (tv < 240) return;
@@ -509,6 +557,7 @@ static void update_note(void) {
     w_pic0 = enc.stats.shown;
     slowest_us = 0;
 }
+#endif
 
 // ---- the start, and the loop ----------------------------------------------------------------
 int main(void) {
@@ -562,6 +611,7 @@ int main(void) {
     sound_init(44100);
     rom_loaded();
     reset();
+    sound_live = true;
     cvf_on_exit(going_back);
     cvusb_start();
     cvd_stage(4);
@@ -572,6 +622,11 @@ int main(void) {
     // by the next ones (back to back, with fewer pictures), up to 6 frames
     // behind; past that the game slows down.
     uint32_t emu_tv = tv_seen, last_note = 0;
+#ifdef NGPC_BENCH
+    b_tv0 = tv_seen;
+    b_emu0 = emu_frames;
+    b_pic0 = enc.stats.shown;
+#endif
     for (;;) {
         service();
         if ((int32_t)(tv_seen - emu_tv) <= 0) continue;
@@ -579,10 +634,17 @@ int main(void) {
         behind = tv_seen - emu_tv > 1;
         emu_tv++;
         const uint32_t t0 = time_us_32();
+#ifdef NGPC_BENCH
+        const uint32_t p0 = pictures;
+#endif
         emulate_frame();
         const uint32_t t1 = time_us_32();
         if (t1 - t0 > slowest_us) slowest_us = t1 - t0;
         emu_frames++;
+#ifdef NGPC_BENCH
+        if (pictures != p0) { b_draw_us += t1 - t0; b_draw++; }
+        else { b_bare_us += t1 - t0; b_bare++; }
+#endif
         saves_service(t1);
         if (tv_seen - last_note >= 240) {
             last_note = tv_seen;
