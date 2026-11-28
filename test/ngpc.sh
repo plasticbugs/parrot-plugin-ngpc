@@ -21,7 +21,12 @@ sim() {
 check() {       # check NAME PATTERN...: each pattern in NAME's log
     name=$1; shift
     for want in "$@"; do
-        grep -Eq -- "$want" "$out/$name/log.txt" || { echo "  FAIL: nothing in $out/$name/log.txt matches: $want"; status=1; }
+        if ! grep -Eq -- "$want" "$out/$name/log.txt" 2>/dev/null; then
+            echo "  FAIL: nothing in $out/$name/log.txt matches: $want"
+            echo "  (what the simulator said, $out/$name.txt:)"
+            tail -25 "$out/$name.txt" 2>/dev/null | sed 's/^/    /'
+            status=1
+        fi
     done
 }
 cd "$plugin"
