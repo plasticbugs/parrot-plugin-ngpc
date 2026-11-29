@@ -30,7 +30,9 @@ set(NPSRC ${NP}/neopop.c ${NP}/bios.c ${NP}/biosHLE.c ${NP}/dma.c ${NP}/flash.c 
 set_source_files_properties(${NPSRC} src/ngpcv.c src/nescv.c src/ngpz80.c PROPERTIES COMPILE_OPTIONS "-O3;-fno-data-sections;-w")
 add_executable(neo_geo_pocket_color src/main.c src/ngpcv.c src/nescv.c src/ngpz80.c ${NPSRC})
 target_include_directories(neo_geo_pocket_color PRIVATE ${CMAKE_CURRENT_LIST_DIR}/src ${NP} ${NP}/TLCS-900h)
-target_compile_definitions(neo_geo_pocket_color PRIVATE NESCV_MEMO_BITS=12 NESCV_FAST_KEYS)
+# NESCV_HEAL: each list sends a register and a slice of VRAM again, so a byte
+# the console read wrong off the bus is gone within a second or two (nescv.h)
+target_compile_definitions(neo_geo_pocket_color PRIVATE NESCV_MEMO_BITS=12 NESCV_FAST_KEYS NESCV_HEAL)
 parrotcart_frames(neo_geo_pocket_color)           # a whole picture every TV frame: the frame kernel
 
 # The features (docs/features.md). Each one links its code, sets up the
@@ -45,6 +47,6 @@ cvcart_features(neo_geo_pocket_color PADS PSRAM CARD)
 
 # The plugin (docs/plugin-rules.md): the ID is yours for good; the version
 # is the release's tag without its v.
-cvcart_plugin(neo_geo_pocket_color ID parrotcart.ngpc NAME "Neo Geo Pocket Color" VERSION 0.1.2 BY "Parrot Cart"
+cvcart_plugin(neo_geo_pocket_color ID parrotcart.ngpc NAME "Neo Geo Pocket Color" VERSION 0.1.3 BY "Parrot Cart"
               ICON src/icon.txt README README.md FILE NGPC.CVP
               HOME /NGPC OPENS .ngc .ngp FILE_ICON src/file_icon.txt)

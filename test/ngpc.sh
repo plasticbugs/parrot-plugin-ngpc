@@ -16,7 +16,7 @@ status=0
 sim() {
     "$plugin/sim/run.sh" src --src '../vendor/neopop/*.c' --src '../vendor/neopop/TLCS-900h/*.c' \
         --include vendor/neopop --include vendor/neopop/TLCS-900h \
-        --define NESCV_MEMO_BITS=12 --define NESCV_FAST_KEYS --headless "$@"
+        --define NESCV_MEMO_BITS=12 --define NESCV_FAST_KEYS --define NESCV_HEAL --headless "$@"
 }
 check() {       # check NAME PATTERN...: each pattern in NAME's log
     name=$1; shift
