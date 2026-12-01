@@ -33,6 +33,7 @@ Plays Neo Geo Pocket Color and Neo Geo Pocket games (`.ngc` and `.ngp` files) on
 - The colour matching uses the Oklab colour space by Björn Ottosson: <https://bottosson.github.io/posts/oklab/>
 - Parrot Cart plugin template and SDK, by the Parrot Cart contributors, MIT: <https://github.com/plasticbugs/parrot-plugin-template>
 - TinyUSB, by Ha Thach and contributors, MIT: <https://github.com/hathach/tinyusb>
+- OGX-Mini's Xbox pad drivers, by wiredOpposite, OpenStickCommunity, Jason Skuby and Ryan Wendland, MIT: <https://github.com/wiredopposite/OGX-Mini>
 - Raspberry Pi Pico SDK, BSD 3-Clause: <https://github.com/raspberrypi/pico-sdk>
 
 The Z80 that plays the sound was written for this plugin and checked against MAME's (BSD 3-Clause) instruction by instruction. It is MIT licensed, so other plugins can use it.
