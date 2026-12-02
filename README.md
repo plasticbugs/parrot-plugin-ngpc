@@ -40,6 +40,8 @@ The Z80 that plays the sound was written for this plugin and checked against MAM
 
 Source: <https://github.com/plasticbugs/parrot-plugin-ngpc>
 
+Neo Geo Pocket and Neo Geo Pocket Color are trademarks of their owners. This plugin isn't made or approved by them.
+
 ## License
 
 GPL-2.0-or-later. See `LICENSE`. The Z80 (`src/ngpz80.c`, `src/ngpz80.h`) is MIT. `THIRD-PARTY.md` lists the parts that came from other projects, and `vendor/neopop/VENDORED.md` what was changed in NeoPop.
