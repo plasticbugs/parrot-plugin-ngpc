@@ -49,4 +49,4 @@ cvcart_features(neo_geo_pocket_color PADS PSRAM CARD)
 # is the release's tag without its v.
 cvcart_plugin(neo_geo_pocket_color ID parrotcart.ngpc NAME "Neo Geo Pocket Color" VERSION 0.1.5 BY "Parrot Cart"
               ICON src/icon.txt README README.md FILE NGPC.CVP
-              HOME /NGPC OPENS .ngc .ngp FILE_ICON src/file_icon.txt)
+              HOME "/NG Pocket" OPENS .ngc .ngp FILE_ICON src/file_icon.txt)

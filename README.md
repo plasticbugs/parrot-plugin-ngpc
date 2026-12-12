@@ -13,7 +13,7 @@ Plays Neo Geo Pocket Color and Neo Geo Pocket games (`.ngc` and `.ngp` files) on
 
 ## What it needs
 
-- Your games on the card, in `/NGPC` or any folder. Press A on one in the menu to play it.
+- Your games on the card, in `/NG Pocket` or any folder. Press A on one in the menu to play it.
 - A game's saves go in a `.ngf` file next to the game, with the game's name, in NeoPop's format. It's written a second after the game saves, and on the way back to the menu.
 - For game pads, a powered USB hub between them and the cart, because the cart can't power them.
 - No BIOS file. NeoPop stands in for the Pocket's BIOS, with English as the language.

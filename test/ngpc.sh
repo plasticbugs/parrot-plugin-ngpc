@@ -32,13 +32,13 @@ check() {       # check NAME PATTERN...: each pattern in NAME's log
 cd "$plugin"
 
 echo "no game"
-mkdir -p "$out/card/NGPC"
+mkdir -p "$out/card/NG Pocket"
 sim --card "$out/card" --ms 2000 --out "$out/none" >"$out/none.txt" 2>&1 || status=1
 check none 'NGPC: pick a game in the menu'
 
 echo "a file that isn't a game"
-printf 'not a game' > "$out/card/NGPC/short.ngc"
-sim --card "$out/card" --open /NGPC/short.ngc --ms 2000 --out "$out/short" >"$out/short.txt" 2>&1 || status=1
+printf 'not a game' > "$out/card/NG Pocket/short.ngc"
+sim --card "$out/card" --open "/NG Pocket/short.ngc" --ms 2000 --out "$out/short" >"$out/short.txt" 2>&1 || status=1
 check short 'NGPC: the file is too small'
 
 if [ -n "$1" ]; then
