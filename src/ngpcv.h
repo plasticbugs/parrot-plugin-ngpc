@@ -10,13 +10,21 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "nescv.h"
+
 #define NGPCV_W 160             // the Pocket's screen
 #define NGPCV_H 152
 #define NGPCV_X 48              // where it goes in the ColecoVision's 256 x 192: whole cells, in the middle
 #define NGPCV_Y 16
 
-// once: the colour tables
-void ngpcv_init(void);
+// The colour tables, for the game with this cartridge header (its first 64
+// bytes): the same for every game but those in ngpcv.c's GAMES, which get
+// settings of their own. Call it as each game starts, after nescv_init(e).
+void ngpcv_init(nescv_t *e, const uint8_t *header);
+
+// How far right the picture goes, 0 or 4 pixels: 4 while a game in GAMES
+// that wants it has its tiles 4 pixels off the ColecoVision's cells.
+int ngpcv_shift(void);
 
 // line (0-151) of the picture, as the Pocket's video chip has it now (and
 // NeoPop's delayed settings, gfx.h), into out[0..159]. It draws tiles and

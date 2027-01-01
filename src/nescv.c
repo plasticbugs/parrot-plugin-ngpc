@@ -27,8 +27,6 @@ static const uint8_t RGB[16][3] = {
 static uint32_t DIST[16][16];   // luma-weighted: 3 dr^2 + 6 dg^2 + db^2
 
 static void dist_init(void) {
-    static bool done;
-    if (done) return;
     for (int a = 0; a < 16; a++)
         for (int b = 0; b < 16; b++) {
             int32_t r = RGB[a][0] - RGB[b][0], g = RGB[a][1] - RGB[b][1], u = RGB[a][2] - RGB[b][2];
@@ -56,8 +54,14 @@ static void dist_init(void) {
         if (DIST[a][b] < HUES[i].least) DIST[a][b] = DIST[b][a] = HUES[i].least;
     }
 #endif
-    done = true;
 }
+
+#ifdef NESCV_HUES
+void nescv_distance(nescv_t *e, int a, int b, uint32_t d) {
+    DIST[a][b] = DIST[b][a] = d;
+    memset(e->memo, 0, sizeof e->memo);     // (rows chosen with the old one)
+}
+#endif
 
 // The NES's 64 colours as TMS9918 colours, chosen by eye from QuickNES's
 // palette (nes_ntsc's default) against OKLab's nearest: a grey stays a grey

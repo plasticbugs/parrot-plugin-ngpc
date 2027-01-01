@@ -189,6 +189,10 @@ typedef struct {
 } nescv_t;
 
 void nescv_init(nescv_t *e);
+// (the Neo Geo Pocket Color plugin) Built with -DNESCV_HUES: how far apart
+// colours a and b are when a row has to give one up (black to grey is
+// 416,000), for a game that needs its own. nescv_init() puts them all back.
+void nescv_distance(nescv_t *e, int a, int b, uint32_t d);
 // true when the next nescv_tv_frame would take a new picture: the time to
 // draw one (a NES frame not drawn costs the emulator less)
 bool nescv_wants_picture(const nescv_t *e);

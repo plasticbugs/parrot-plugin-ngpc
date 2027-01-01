@@ -41,10 +41,35 @@ static void oklab(float r, float g, float b, float *o) {
     o[2] = 0.0259040371f * l + 0.7827717662f * m - 0.8086757660f * s;
 }
 
+// Settings for one game, known by its cartridge header: the software ID
+// (0x20-0x21), its sub-code (0x22) and the title (0x24-0x2F).
+typedef struct {
+    uint16_t id;
+    uint8_t sub;
+    char title[13];
+    uint16_t from;              // this colour (0x0BGR)
+    uint8_t to;                 // becomes this one (1-15)
+    bool shift;                 // ngpcv_shift()
+} game_t;
+static const game_t GAMES[] = {
+    // Bust-A-Move Pocket (USA): the pale blue behind the balls in light blue,
+    // not grey. Its wide rounds (1, 10, 20 ...) are 4 pixels off the cells.
+    {0x0031, 0x01, "PUZZLE-B-USA", 0xFDC, 5, true},
+};
+static const game_t *game;      // the one running, or NULL
+
+static const game_t *find_game(const uint8_t *h) {
+    for (unsigned i = 0; i < sizeof GAMES / sizeof GAMES[0]; i++) {
+        const game_t *g = &GAMES[i];
+        if ((h[0x20] | h[0x21] << 8) == g->id && h[0x22] == g->sub && !memcmp(h + 0x24, g->title, 12)) return g;
+    }
+    return NULL;
+}
+
 // Each colour to the TMS9918 colour nearest in OKLab, except that one with
 // little colour in it goes to black, grey or white: the nearest to a
 // middle grey is the light blue, and a grey that turns blue looks wrong.
-void ngpcv_init(void) {
+void ngpcv_init(nescv_t *e, const uint8_t *header) {
     float tab[16][3];
     for (int c = 1; c < 16; c++) oklab(lin(TMS[c][0] / 255.0f), lin(TMS[c][1] / 255.0f), lin(TMS[c][2] / 255.0f), tab[c]);
     for (int i = 0; i < 4096; i++) {
@@ -61,6 +86,20 @@ void ngpcv_init(void) {
         }
         lut[i] = best;
     }
+    game = find_game(header);
+    if (game) {
+        lut[game->from] = game->to;
+        // What's in front keeps its colour, and gives up its outline if it
+        // must. Dark blue is nearer: a blue ball keeps its outline where the
+        // corners round it are all that's left of the background.
+        for (int c = 2; c < 16; c++)
+            if (c != game->to && c != 11 && c != 12) nescv_distance(e, game->to, c, c == 4 ? 100000 : 190000);
+    }
+    gfx_pal_dirty = TRUE;
+}
+
+int ngpcv_shift(void) {
+    return game && game->shift && (scroll1x & 7) == 4 && (scroll2x & 7) == 4 ? 4 : 0;
 }
 
 uint8_t ngpcv_colour(uint16_t bgr) { return lut[bgr & 0xFFF]; }

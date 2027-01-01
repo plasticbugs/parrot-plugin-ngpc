@@ -406,10 +406,19 @@ static uint32_t pictures;
 static bool behind;
 static uint8_t undrawn;         // frames since the last picture
 
+// Moved 4 pixels right (ngpcv_shift), it takes 21 cells across, half of the
+// first and the last black.
+static int pic_x = NGPCV_X;
+
 void system_draw_line(_u8 line) {
-    ngpcv_line(line, &band[line & 7][NGPCV_X]);
+    uint8_t *const o = &band[line & 7][pic_x];
+    ngpcv_line(line, o);
+    if (pic_x & 7) {                            // (what hangs off its edges)
+        memset(o - 4, C_BLACK, 4);
+        memset(o + NGPCV_W, C_BLACK, 4);
+    }
     if ((line & 7) == 7)
-        nescv_band_cols(&enc, NGPCV_Y / 8 + (line >> 3), &band[0][0], 256, NULL, NGPCV_X / 8, (NGPCV_X + NGPCV_W) / 8);
+        nescv_band_cols(&enc, NGPCV_Y / 8 + (line >> 3), &band[0][0], 256, NULL, pic_x / 8, (pic_x + NGPCV_W + 7) / 8);
 }
 
 // the end of each line (line is the next one)
@@ -421,6 +430,11 @@ void system_line(_u8 line) {
         gfx_draw_on = drawing;
         if (drawing) {
             nescv_band_start(&enc);
+            const int x = NGPCV_X + ngpcv_shift();
+            if (x != pic_x) {                   // (the cells it leaves go black)
+                pic_x = x;
+                borders_set = false;
+            }
             if (!borders_set) {
                 for (int r = 0; r < NESCV_ROWS; r++) nescv_band_cols(&enc, r, black_row, 0, ident, 0, NESCV_COLS);
                 borders_set = true;
@@ -598,7 +612,7 @@ int main(void) {
     cvd_stage(3);
 
     // the emulator
-    ngpcv_init();
+    ngpcv_init(&enc, CVPSRAM_CACHED);
     bios = CVPSRAM_CACHED + BIOS_AT;
     bios_install();
     rom.data = CVPSRAM_CACHED;
