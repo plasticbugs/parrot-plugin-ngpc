@@ -34,6 +34,28 @@ static void dist_init(void) {
             int32_t r = RGB[a][0] - RGB[b][0], g = RGB[a][1] - RGB[b][1], u = RGB[a][2] - RGB[b][2];
             DIST[a][b] = (uint32_t)(3 * r * r + 6 * g * g + u * u);
         }
+#ifdef NESCV_HUES
+    // In that measure the yellows are next to grey and white: dark yellow to
+    // grey is 15,318, where middle green is 107,000 and black 416,000. So a
+    // row with a yellow ball, its black outline and a grey background gave
+    // up the yellow, and the ball was an empty ring (an orange one too, and
+    // parts of the green and purple ones). With these it gives up the
+    // outline on that row and keeps the ball. Dark yellow's to white
+    // has to stay within 52,000 of its to grey, or white stands in for the
+    // grey next to a highlight. Light yellow's is small, as pale browns and
+    // skin become light yellow too. (Dark green isn't here: it took the
+    // black out of small dark pictures.)
+    static const struct { uint8_t a, b; uint32_t least; } HUES[] = {
+        {10, 14, 190000}, {10, 15, 150000},     // dark yellow: grey, white
+        {2, 14, 150000}, {9, 14, 150000},       // middle green, light red (orange): grey
+        {13, 14, 150000},                       // magenta: grey
+        {11, 14, 30000},                        // light yellow: grey
+    };
+    for (unsigned i = 0; i < sizeof HUES / sizeof HUES[0]; i++) {
+        const uint8_t a = HUES[i].a, b = HUES[i].b;
+        if (DIST[a][b] < HUES[i].least) DIST[a][b] = DIST[b][a] = HUES[i].least;
+    }
+#endif
     done = true;
 }
 

@@ -5,7 +5,8 @@
 // NESCV_FAST_KEYS (keys compared a word at a time) and the key for pixels
 // that are colours already (lut NULL). NESCV_HEAL (each list sends a
 // register and a slice of VRAM again) is from the SMS & Game Gear plugin's
-// copy, as its 0.2.9 has it.
+// copy, as its 0.2.9 has it. NESCV_HUES (yellow, orange, green and
+// purple keep their colour next to grey) is the NGPC plugin's.
 //
 // nescv: the cart's side of a NES picture on the ColecoVision. Portable C
 // (no pico-sdk), used by the NES plugin and by the Mac test.
